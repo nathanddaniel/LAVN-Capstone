@@ -46,6 +46,18 @@ The tests use mocks and synthetic inputs without cameras or credentials. The fil
 3. On the Pi, run both feeds for a sustained interval. Record steady-state frame delivery and packet loss separately (e.g. a local Wireshark capture with TCP retransmission/sequence analysis; report loss estimates separately from recovered video and interruptions). Temporarily disconnect one camera, verify the other keeps advancing, and measure from actual interruption to the loss log and from restored reachability to advancing video. Repeat for the other camera. Record when the physical link was restored; a camera cannot reconnect while offline.
 4. Validate recording through camera disconnects, graceful shutdown, forced termination, and storage faults. Later, evaluate substream or primary sampling for detection with the 5 ± 1 fps baseline. Keep detection independent of capture.
 
+## Recording verification
+
+On December 25, 2026, both physical Tapo C120s recorded over RTSP/TCP `/stream1` for approximately 7 min 52 s on Windows. Each camera produced 16 finalized MP4s. All 32 passed an offline strict decode check. The observed 2560×1440 primary resolution leaves NET-1 open against the 1920×1080 requirement.
+
+Use this command to check a finalized recording:
+
+```text
+ffmpeg -nostdin -v error -xerror -err_detect explode -i "PATH_TO_RECORDING.mp4" -map 0:v:0 -fps_mode:v passthrough -enc_time_base:v demux -f null -
+```
+
+The earlier bare `-f null -` check rounded distinct decoded-frame timestamps onto the same output tick and reported DTS errors. The command above keeps the input time base and checks decoding. Real-time frame delivery and packet loss require separate measurements. See the [development handoff](docs/DEVELOPMENT_HANDOFF.md#offline-dts-investigation-and-decode-procedure) for the packet, seeking, and segment assembly results.
+
 ## Historical camera and RTSP verification
 
 Windows loopback test (synthetic H.264 RTSP publishers, not C120 results): the probe measured 320×180 at 20 fps and 256×144 at 15 fps, matching the generated feeds. Interrupting video on one connection without closing its socket triggered a loss log after 4.44 s; it resumed 3.81 s after video was made available again. The other stream kept advancing, and both workers stopped cleanly. These timings do not certify recovery over the WLAN.
@@ -67,8 +79,8 @@ In a separate 40 s run of both ingestion workers, the FFmpeg video frame counter
 
 | Requirement | Prototype evidence and remaining checks |
 | --- | --- |
-| SYS-3 / VT-1 | Prior handoff: both `/stream1` feeds viewed and probed concurrently on Windows. Configured RTSP URLs do not verify ONVIF discovery or simultaneous ingestion on the Pi. |
-| NET-1 / VT-2 | Target: 1920×1080 at 18–22 fps and ≤1% sustained packet loss. Prior handoff: both `/stream1` feeds reported 2560×1440, 20/1 fps, and 305 frames in a nominal 15 s media interval. The geometry differs from the specified 1080p profile; confirm a supported 1080p camera setting or formally revise the requirement. Neither the prior probe nor the service establishes sustained loss. |
+| SYS-3 / VT-1 | Both physical `/stream1` feeds recorded concurrently on Windows. ONVIF discovery and simultaneous ingestion on the Pi remain unverified. |
+| NET-1 / VT-2 | Target: 1920×1080 at 18–22 fps and ≤1% sustained packet loss. The Windows recording trial observed 2560×1440. Supported native 1080p, sustained real-time delivery, and packet loss remain to be verified. |
 | NET-2 / VT-2 | `/stream2` characterization is useful for choosing a source but is not a test of the detection input. Verify the actual sampler output meets 5 ± 1 fps under load. |
-| NET-3 / VT-2 | Blueprint target: reconnect within 30 s; the risk discussion also calls for a loss alert within 5 s. The prototype logs local health transitions (not user notifications). Verify both timings on the actual WLAN/Pi. |
+| NET-3 / VT-2 | Blueprint target: reconnect within 30 s. The risk discussion also calls for a loss alert within 5 s. The prototype logs local health transitions. The Windows live trial did not interrupt either camera, and physical recovery timing remains open. |
 | DET-3 / VT-3, VT-4 | Deferred: prove selectable models work through one adapter without engine code changes. No model dependency in ingestion. |

@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-25 — Verify the first live recordings and investigate FFmpeg DTS warnings
+
+- **Activity.** Verification and documentation. Updated `docs/DEVELOPMENT_HANDOFF.md`, `README.md`, and this changelog.
+- **Live trial.** From 18:02:14 to 18:10:05 local time on Windows, both Tapo C120s recorded concurrent RTSP/TCP `/stream1` feeds with no logged restarts or storage pauses and a reported graceful shutdown. Each camera finalized 16 MP4s, totaling 27.52 MiB for Camera 01 and 41.92 MiB for Camera 02.
+- **Offline investigation.** All 32 files had strictly increasing packet PTS/DTS on a 90 kHz clock and decoded without errors or frame-count mismatches. Representative seeks and adjacent-segment assembly passed. The DTS warning came from rounding in the decoded-frame null output. The preferred check now uses `-fps_mode:v passthrough -enc_time_base:v demux`. The results support leaving the recorder and existing MP4s as they are.
+- **Traceability and follow-up.** SYS-3 / VT-1 is partially demonstrated on Windows. NET-1 / VT-2 remains open at 2560×1440 against the 1920×1080 baseline, with sustained delivery and packet loss unmeasured. Physical recovery, cadence and playback smoothness, Pi 5 performance, and formal V&V remain open. The 99,604-byte synthetic budget overshoot still requires a bound or mitigation before STO-1 / VT-6.
+
 ### 2026-12-25 — Harden recording under RTSP and storage faults
 
 - **Files.** Updated `scripts/ingest_cameras.py`, `scripts/recording.py`, `tests/test_recording.py`, `README.md`, `docs/DEVELOPMENT_HANDOFF.md`, and this changelog. Added `tests/test_recording_faults.py`.

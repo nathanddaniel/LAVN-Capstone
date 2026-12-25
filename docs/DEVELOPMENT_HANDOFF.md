@@ -1,8 +1,8 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status:** Phase 1B hardens optional two-camera local MP4 recording and adds repeatable Windows loopback fault drills. Windows laptop storage is approved for development, and the Raspberry Pi 5 remains the deployment target. Live-camera recording, Pi bring-up, and formal verification remain open.
+**Status:** Phase 1B hardens two-camera local MP4 recording. The first physical-camera recording trial on the Windows development laptop produced 32 finalized MP4s, all of which passed a subsequent offline decode check. Physical-camera recovery, Raspberry Pi 5 deployment, sustained performance, and formal verification remain open.
 
-**Evidence:** Current behavior is based on the tracked source and tests. The [changelog](CHANGELOG.md) records the reported Windows hardening checks. Earlier VLC and primary-stream results came from the project handoff, and the remaining Windows camera and loopback observations came from the original prototype test output. The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
+**Evidence:** Current behavior is based on the tracked source and tests. The live trial evidence comes from the reported run and ingestion logs. Offline findings come from the subsequent read-only FFprobe and FFmpeg inspection. Earlier VLC, probe, and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
 ## 1. Project Overview
 
@@ -39,6 +39,33 @@ Current path: **cameras → RTSP/TCP → two independent FFmpeg workers → opti
 
 ## 3. Implementation Checks and Historical Camera Testing
 
+### First physical-camera recording trial on Windows
+
+On **December 25, 2026**, the Windows development laptop recorded two physical Tapo C120s concurrently using RTSP/TCP `/stream1`. The run lasted approximately **7 min 52 s**, from **18:02:14 to 18:10:05 local time**. Both streams advanced throughout the run. The ingestion logs showed zero camera restarts or storage pauses, and the service reported a graceful shutdown.
+
+| Camera | Finalized MP4s | Archive size | Frames decoded in the subsequent offline check |
+| --- | ---: | ---: | ---: |
+| LAVN-Camera-01 | 16 | 27.52 MiB | 9,416 |
+| LAVN-Camera-02 | 16 | 41.92 MiB | 9,415 |
+
+Camera 01's first segment was H.264 at **2560×1440**, lasted **30.076844 s**, had a reported average rate of approximately **19.95 fps**, and was **1,862,322 bytes**. This trial partially demonstrates SYS-3 / VT-1 concurrent recording on Windows. NET-1 stays open because the primary resolution differs from the specified 1920×1080. The trial did not measure sustained real-time delivery or packet loss, and neither camera was physically interrupted.
+
+### Offline DTS investigation and decode procedure
+
+**Observed.** FFprobe 9.1 inspected the video packets in all 32 finalized files and decoded-frame timestamps in early, middle, and final segments from each camera. Stored packet PTS and DTS were strictly increasing, with no missing, duplicate, or backward timestamps. Every segment started on a keyframe at PTS/DTS zero with a **1/90,000 s** time base. All 32 files decoded end to end with FFmpeg 9.1, with zero decoder errors or frame-count mismatches. Two seeks in each of the six representative files returned the requested five frames. A three-segment stream-copy assembly per camera also passed, with strictly increasing output DTS in the in-memory MP4s.
+
+**Cause of the warning.** The earlier `ffmpeg -v error -i "PATH_TO_RECORDING.mp4" -f null -` check reproduced the DTS messages in all six representative clips. On Camera 01's first clip, the default decoded-frame output used a 1/20 s clock and rounded input ticks 49,500–49,508 to the same output tick, 11. The null muxer reported `11 >= 11`. Keeping the demuxer time base removed the warnings on the same clips. The stored timestamps remained ordered and the decoder reported no errors. The evidence supports leaving the recorder and the existing files as they are.
+
+Use this strict decode check for finalized recordings:
+
+```text
+ffmpeg -nostdin -v error -xerror -err_detect explode -i "PATH_TO_RECORDING.mp4" -map 0:v:0 -fps_mode:v passthrough -enc_time_base:v demux -f null -
+```
+
+The command avoids the default output clock rounding and preserves the recorded cadence for the decode check. It verifies decoding without independently measuring real-time delivery or network packet loss. Production publication checks the packet table and file structure, without decoding every frame or explicitly checking timestamp ordering. [Recording publication code](../scripts/recording.py)
+
+**Unresolved cadence.** The representative median timestamp interval was approximately **50 ms**. Across the archive, intervals ranged from **one 90 kHz tick** to approximately **488 ms**. The stored spacing could cause brief holds and bursts during playback. Playback smoothness and whether the uneven timing originated at the camera, during RTP handling, or during MP4 writing remain unverified.
+
 ### Phase 1B recording resilience checks on Windows
 
 On Windows x64, `py -B -m unittest discover -s tests -v` passed **37 tests in 76.925 s** with FFmpeg and FFprobe 9.1 and MediaMTX 1.23.0 on PATH. The loopback fixture uses two FFmpeg H.264 publishers at 160×96 and 10 fps with 1 s keyframes and a 200 kb/s encoder target. It overrides the segment target to 2 s and leaves the production 1 s capacity check and 4 s steady-state watchdog in place. A TCP relay blocks delivery to one recorder without closing its socket. The suite uses temporary directories and no camera settings.
@@ -48,7 +75,7 @@ On Windows x64, `py -B -m unittest discover -s tests -v` passed **37 tests in 76
 - **Publication and storage faults:** A truncated MP4 with an intact header and first packet stayed staged. Unit tests covered missing directories, the shared free-space floor, and injected filesystem and FFmpeg disk-full errors. Permission failure was also injected during the loopback run.
 - **STO-1 capacity guard, synthetic:** In four camera samples across two service runs, the 30,000-byte per-camera budgets reached **97,305 and 129,604 bytes**, and the 80,000-byte budgets reached **139,442 and 139,454 bytes**. Maximum observed overshoot was **99,604 bytes** against a 100,000-byte fixture ceiling. Counts include staged and finalized data and manifests after shutdown. Each camera logged the pause and launched only once during its run, including 5.1 s of observation after both paused. Buffering and finalization can affect overshoot. Treat the result as a fixture observation, not a portable upper bound or a retention result.
 
-Evidence is in [the RTSP fault tests](../tests/test_recording_faults.py), [the recording tests](../tests/test_recording.py), and the Windows suite output. The build is ready for a supervised Windows camera trial with storage headroom after physical camera use is approved. Hardware cameras, Pi OS and POSIX signal delivery, actual disk exhaustion, and formal V&V remain untested.
+Evidence is in [the RTSP fault tests](../tests/test_recording_faults.py), [the recording tests](../tests/test_recording.py), and the Windows suite output. These were synthetic tests. The later physical-camera trial is documented above. Pi OS, POSIX signal delivery, actual disk exhaustion, and formal V&V remain untested.
 
 ### Phase 1A recording checks on Windows
 
@@ -66,7 +93,7 @@ The smoke tests substituted local inputs for RTSP. They did not exercise physica
 | SYS-3 / NET-3 unit tests | **17 passed, zero failures** in 1.113 s using `py -B -m unittest discover -s tests -v`. | [Tracked tests](../tests/test_ingest_cameras.py) cover reader initialization, startup and pipe failure, child launch and exit, initial and stalled progress, bounded cleanup, retry and cancellation, signal handling, and isolation of a retrying camera from its healthy peer. These tests use mocks and synthetic inputs. |
 | Local subprocess smoke test | **Passed.** Two real local Python child processes were reaped and both progress pipes closed. One child reported progress before cancellation. The other exercised an injected reader startup failure. | A temporary Windows harness substituted local child processes for FFmpeg. The hardening task output reported both cases. This test exercised OS process and pipe cleanup without RTSP traffic. |
 
-The hardening task also reported passing `--help` checks for both ingestion and probe CLIs. Live-camera tests of the hardened build, Raspberry Pi OS smoke testing, and formal VT-2 were not run.
+The hardening task also reported passing `--help` checks for both ingestion and probe CLIs. That task's checks were Windows-only and used no physical cameras. The later live recording trial is documented above.
 
 ### Historical camera and RTSP tests before hardening
 
@@ -101,18 +128,18 @@ The tests used locally configured IP addresses and Tapo Camera Accounts. The cur
 
 | Requirement / test | Baseline | Current evidence and status |
 | --- | --- | --- |
-| SYS-3 / VT-1 | Concurrent streams from at least two wireless ONVIF cameras over the local WLAN | **Partially demonstrated:** dual RTSP feeds ingested on Windows; ONVIF discovery, the target Pi, and operation without external services were not verified. |
-| NET-1 / VT-2 | 1920×1080 primary, 20 ± 2 fps, ≤1% sustained packet loss | **Not verified:** prior primary geometry differs from the baseline; its reported rate is not sustained delivery evidence. Secondary results do not satisfy a primary-stream requirement. No packet-loss measurement. |
+| SYS-3 / VT-1 | Concurrent streams from at least two wireless ONVIF cameras over the local WLAN | **Partially demonstrated:** both physical primary RTSP feeds recorded concurrently on Windows. ONVIF discovery, operation without external services, and the target Pi remain unverified. |
+| NET-1 / VT-2 | 1920×1080 primary, 20 ± 2 fps, ≤1% sustained packet loss | **Open:** live recordings were 2560×1440. The reported file rate is media metadata. Sustained delivery and packet loss remain unmeasured. |
 | NET-2 / VT-2 | Decimated detection input at 5 ± 1 fps per VT-2 | **Not implemented:** no sampler or detection input. Verify actual rate and frame age under concurrent capture/model load. |
-| NET-3 / VT-2 | Re-establish a lost stream within 30 s | **Partially demonstrated:** Windows loopback recording recovered from a publisher disconnect and an established socket stall while the other camera kept publishing. Physical recovery on the Pi and formal VT-2 timing remain untested. The blueprint separately mentions a 5 s loss alert. Prototype logs are local health messages. |
+| NET-3 / VT-2 | Re-establish a lost stream within 30 s | **Partially demonstrated in simulation:** Windows loopback recording recovered from a publisher disconnect and an established socket stall while the other camera kept publishing. Physical disconnection and recovery remain unmeasured on Windows and Pi. The blueprint separately mentions a 5 s loss alert. Prototype logs are local health messages. |
 | SYS-4, DET-3 / VT-4; DET-1 / VT-3 | Selectable models through a common adapter; default-model benchmark. Table 4 summarizes ≥90% true positives; Table 1 includes a ±5% expression. | **Deferred:** implement/test default and alternative models without engine changes; confirm benchmark acceptance interpretation before formal sign-off. §4 specifies 100 pre-labeled clips. |
-| CLP-1 / VT-5; STO-1 / VT-6 | 2 ± 1-minute event clips including pre-roll; seven-day rolling retention within stated tolerance | **Foundational recording implemented:** synthetic MP4 publication and capacity guards exercised. Event clips, pre-roll and rolling retention remain deferred. |
+| CLP-1 / VT-5; STO-1 / VT-6 | 2 ± 1-minute event clips including pre-roll; seven-day rolling retention within stated tolerance | **Foundational recording demonstrated:** live MP4 publication and offline adjacent-segment assembly succeeded. Event clips, pre-roll and rolling retention remain deferred. The observed budget overshoot must be addressed or bounded before STO-1 / VT-6 verification. |
 | SYS-1, SYS-2, SEC-2 / VT-8 | On-prem processing/storage, no video sent to internet-hosted services, authenticated dashboard | **Local output implemented:** recorder produces local files. Deployment egress and dashboard authentication remain untested. |
 | SYS-5 / VT-9; SYS-6 / VT-7; SYS-7 / VAL-1 | Live dashboard feeds within 5 s; event notification within 30 s of confirmation; setup within 5 min and integrated residential workflow | **Deferred:** the associated end-to-end capabilities are not implemented. |
 
 ## 6. Current Repository State
 
-**Implementation baseline for this handoff.** The reliability hardening and its tests are tracked on `main` in commit `8708dce`. That commit also tracks the mandatory development documentation policy in `AGENTS.md` and creates the engineering changelog.
+**Implementation baseline for this handoff.** Phase 1B recording hardening and its tests are tracked on `main` in commit `4c66d3c`. The live trial and DTS investigation document verification of the existing recorder.
 
 ```text
 LAVN/
@@ -151,11 +178,12 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 ## 7. Problems and Unresolved Questions
 
 - Can both C120s produce a native 1080p primary profile without sacrificing acceptable cadence or reliability? Are both profiles stable when opened together on each camera?
+- Verify playback smoothness and trace the source of uneven frame spacing. The offline DTS diagnosis establishes output-clock rounding as the cause of the warning without locating the origin of the stored cadence.
 - Why did the live secondary probes omit the timestamp-derived rate: incomplete timestamps, out-of-order values, or another validation condition? The retained output does not distinguish these cases. Use a sanitized instrumented test if the timestamp behavior matters.
 - Define “sustained packet loss” operationally before VT-2: specify capture point, denominator, time window, and whether the metric counts TCP retransmissions or another agreed network-layer event. Report transport retransmission, visible frame gaps, and application outages separately; none can be inferred from an average FPS.
 - Evaluate false-stall risk from keyframe wait, buffering, jitter, or slow reconnects; FFmpeg progress is sampled, not a per-frame arrival timestamp. Current generic errors cannot distinguish many authentication, network, and media failures. Confirm the restart/shutdown path on Raspberry Pi OS.
 - Verify on the Pi that signal-driven shutdown reaps both FFmpeg children. The CLI reports a failure if it cannot confirm cleanup, and bounded waits cannot guarantee an OS-level process exit.
-- Repeat limit and missing-volume checks on the intended recording volume. The measured overshoot applies to the loopback fixture. Real camera bitrates and production segment sizes can change it. Unpublished tails and manifests consume storage until manually reviewed.
+- Repeat limit and missing-volume checks on the intended recording volume. The **99,604-byte** maximum observed overshoot is acceptable temporarily for supervised development with headroom. It is not a proven maximum and must be addressed or bounded before STO-1 / VT-6 verification. Unpublished tails and manifests consume storage until manually reviewed.
 - Check actual Pi resources, bitrate, usable storage capacity, and write endurance before promising retention. The blueprint's storage sizing assumes approximately 2 Mb/s per primary stream; present camera bitrate is unmeasured. Define retention/deletion behavior and crash-safe segment finalization before enabling unattended writes.
 - Decide what ONVIF functionality is required in the shipped product versus tested for VT-1, and how offline/local-only operation, access control, and notification delivery will be verified.
 
@@ -163,10 +191,10 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | Run a supervised Windows recording smoke test after approving physical camera use. Then repeat on the Pi and confirm camera mapping, both profiles, ONVIF discovery, and native 1080p feasibility. | Observe at least two finalized segments per camera, decode them locally, and verify child shutdown. Record profile, bitrate, and usable storage headroom. Keep any NET-1 profile mismatch open. |
+| 1 | Run a supervised physical-camera recovery trial on Windows with approval to interrupt each camera. Then bring up both feeds on the Pi 5. | Time each disconnect and reconnect, verify peer recording continues, and validate the recovered files. On the Pi, verify both profiles, ONVIF discovery, signal-driven shutdown, and 1080p feasibility. |
 | 2 | Run a sustained baseline and controlled failure drills after Pi bring-up. Agree on the VT-2 loss methodology first. | Measure both primaries simultaneously against 18–22 fps and ≤1% sustained loss at the required profile. Interrupt each camera separately, verify the unaffected feed continues, and record outage onset, local loss detection, restoration of reachability, and first advancing video. Test the 30 s recovery criterion with a documented outage protocol, and evaluate the 5 s loss-report target separately. |
 | 3 | Repeat the Phase 1B recording reliability drills on the Pi and test the intended volume. | Verify peer publication, session isolation, archive integrity, POSIX SIGTERM cleanup, and storage behavior with Pi media and measured camera bitrates. |
 | 4 | Prototype the detector input separately from recording, then define the common model adapter. | Verify a configurable 5 fps default reaches 4–6 fps at the actual detection input under supported concurrent load; show bounded frame age and no slowdown of capture when a model is slow. Compare primary sampling with the secondary source and test two compatible models. |
 | 5 | Build recording retrieval, event clips, authentication, notifications, and dashboard incrementally after upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1; demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone:** A supervised Windows recording run with both physical cameras, followed by a dual-primary Pi run for VT-1/VT-2 evidence and a documented resolution decision. NET-2 stays open until a detection sampler can be tested.
+**Next milestone:** Measure physical-camera recovery and playback smoothness on Windows, then run both primary feeds on the Pi 5 for sustained performance and VT-1/VT-2 evidence. NET-2 stays open until a detection sampler can be tested.
