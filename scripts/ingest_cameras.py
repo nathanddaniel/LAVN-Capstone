@@ -18,6 +18,12 @@ POLL_INTERVAL = 0.25
 STABLE_AFTER = 10.0
 MAX_RETRY_DELAY = 5.0
 HEARTBEAT_INTERVAL = 30.0
+CHILD_EXIT_TIMEOUT = 2.0
+READER_JOIN_TIMEOUT = 1.0
+
+
+class WorkerCleanupError(RuntimeError):
+    """The worker cannot safely start another FFmpeg process."""
 
 
 class VideoProgress:
@@ -29,18 +35,55 @@ class VideoProgress:
         self.last_frame_at = None
 
     def read(self, pipe):
-        for line in pipe:
-            key, _, value = line.partition("=")
-            if key == "frame" and value.strip().isdecimal():
-                frames = int(value)
-                with self.lock:
-                    if frames > self.frames:
-                        self.frames = frames
-                        self.last_frame_at = monotonic()
+        try:
+            with pipe:
+                for line in pipe:
+                    key, _, value = line.partition("=")
+                    if key == "frame" and value.strip().isdecimal():
+                        frames = int(value)
+                        with self.lock:
+                            if frames > self.frames:
+                                self.frames = frames
+                                self.last_frame_at = monotonic()
+        except (OSError, ValueError):
+            # The worker detects that the reader stopped and retries this camera.
+            return
 
     def snapshot(self):
         with self.lock:
             return self.frames, self.last_frame_at
+
+
+def cleanup_child(process, reader):
+    reaped = False
+    try:
+        # The null sink has no trailer to finalize. Retry the kill once if the
+        # child's exit could not be confirmed during the first bounded wait.
+        for _ in range(2):
+            try:
+                process.kill()
+            except OSError:
+                # The child may have exited already. Still wait to reap it.
+                pass
+            try:
+                process.wait(timeout=CHILD_EXIT_TIMEOUT)
+                reaped = True
+                break
+            except subprocess.TimeoutExpired:
+                continue
+            except OSError:
+                raise WorkerCleanupError("could not reap FFmpeg") from None
+        else:
+            raise WorkerCleanupError("FFmpeg did not exit after termination") from None
+    finally:
+        if reader is None:
+            process.stdout.close()
+        else:
+            # The reader owns the pipe. Closing it from here could block behind
+            # a read even after join has timed out.
+            reader.join(timeout=READER_JOIN_TIMEOUT)
+            if reader.is_alive() and reaped:
+                raise WorkerCleanupError("FFmpeg progress reader did not stop")
 
 
 def ingest_once(ffmpeg, camera, stop):
@@ -58,13 +101,19 @@ def ingest_once(ffmpeg, camera, stop):
     except OSError:
         return "could not start FFmpeg", False
 
-    progress = VideoProgress()
-    reader = Thread(target=progress.read, args=(process.stdout,))
-    reader.start()
-    healthy_since = None
-    heartbeat_at = None
-    last_reported_frames = 0
+    reader = None
     try:
+        try:
+            progress = VideoProgress()
+            progress_reader = Thread(target=progress.read, args=(process.stdout,), daemon=True)
+            progress_reader.start()
+            reader = progress_reader
+        except (OSError, RuntimeError):
+            return "could not start FFmpeg progress reader", False
+
+        healthy_since = None
+        heartbeat_at = None
+        last_reported_frames = 0
         while not stop.is_set():
             now = monotonic()
             frames, last_frame_at = progress.snapshot()
@@ -72,6 +121,8 @@ def ingest_once(ffmpeg, camera, stop):
                       and last_frame_at - healthy_since >= STABLE_AFTER)
             if (exit_code := process.poll()) is not None:
                 return f"FFmpeg exited ({exit_code})", stable
+            if not reader.is_alive():
+                return "FFmpeg progress reader stopped", stable
             if last_frame_at is None:
                 if now - started >= STARTUP_TIMEOUT:
                     return "no initial video progress", False
@@ -90,12 +141,7 @@ def ingest_once(ffmpeg, camera, stop):
             stop.wait(POLL_INTERVAL)
         return "stopped", False
     finally:
-        # Null output has no trailer to preserve. Force termination so a hung
-        # socket cannot block retries or shutdown on either Windows or Linux.
-        process.kill()
-        process.wait()
-        reader.join()
-        process.stdout.close()
+        cleanup_child(process, reader)
 
 
 def supervise_camera(ffmpeg, camera, stop):
@@ -109,6 +155,54 @@ def supervise_camera(ffmpeg, camera, stop):
         logging.warning("%s unavailable: %s; retrying in %.0fs", camera.name, reason, retry_delay)
         stop.wait(retry_delay)
         retry_delay = min(retry_delay * 2, MAX_RETRY_DELAY)
+
+
+def run_workers(ffmpeg, cameras):
+    stop = Event()
+    shutdown_requested = False
+
+    def request_shutdown(_signum, _frame):
+        # Avoid interrupting cleanup or taking Event's lock in a signal handler.
+        nonlocal shutdown_requested
+        shutdown_requested = True
+
+    previous_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        for sig in previous_handlers:
+            signal.signal(sig, request_shutdown)
+        with ThreadPoolExecutor(max_workers=len(cameras)) as executor:
+            workers = {}
+            try:
+                for camera in cameras:
+                    if shutdown_requested:
+                        break
+                    workers[executor.submit(supervise_camera, ffmpeg, camera, stop)] = camera
+                while not shutdown_requested and not any(worker.done() for worker in workers):
+                    stop.wait(POLL_INTERVAL)
+            finally:
+                stop.set()
+
+        failed = False
+        for worker, camera in workers.items():
+            error = worker.exception()
+            if isinstance(error, WorkerCleanupError):
+                logging.error("%s worker cleanup failed: %s", camera.name, error)
+            elif error is not None:
+                # Exception details can contain credentialed process arguments.
+                logging.error("%s worker failed unexpectedly", camera.name)
+            else:
+                continue
+            failed = True
+        if failed:
+            return 1
+        if not shutdown_requested:
+            logging.error("A camera worker stopped unexpectedly")
+            return 1
+        logging.info("Stopped ingestion")
+        return 0
+    finally:
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
 
 
 def main():
@@ -125,20 +219,8 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.info("Starting two RTSP/TCP /%s workers; discarding video output", stream)
-    stop = Event()
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
-    with ThreadPoolExecutor(max_workers=len(cameras)) as executor:
-        try:
-            workers = [executor.submit(supervise_camera, ffmpeg, camera, stop) for camera in cameras]
-            while not stop.wait(POLL_INTERVAL):
-                for worker in workers:
-                    if worker.done():
-                        worker.result()
-        except KeyboardInterrupt:
-            logging.info("Stopping ingestion")
-        finally:
-            stop.set()
+    return run_workers(ffmpeg, cameras)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
