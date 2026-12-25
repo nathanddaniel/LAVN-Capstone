@@ -37,7 +37,7 @@ From the repository root with the virtual environment active:
 python -B -m unittest discover -s tests -v
 ```
 
-The tests use mocks and synthetic inputs without cameras or credentials. The two recording smoke tests run when FFmpeg and FFprobe are on PATH and require a build with `libx264` for the synthetic source. See the [development handoff](docs/DEVELOPMENT_HANDOFF.md#phase-1a-recording-checks-on-windows) for the Windows results.
+The tests use mocks and synthetic inputs without cameras or credentials. The file-based recording tests require FFmpeg and FFprobe on PATH and `libx264` for the synthetic source. To include the RTSP fault drills, also put [MediaMTX v1.23.0](https://github.com/bluenviron/mediamtx/releases/tag/v1.23.0) on PATH. The tests start their own loopback fixture and use temporary storage. Run just the RTSP drills with `python -B -m unittest discover -s tests -p test_recording_faults.py -v`. See the [development handoff](docs/DEVELOPMENT_HANDOFF.md#phase-1b-recording-resilience-checks-on-windows) for Windows results.
 
 ## Ingestion plan
 

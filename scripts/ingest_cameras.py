@@ -12,7 +12,7 @@ from threading import Event, Lock, Thread
 from time import monotonic
 
 from camera_config import STREAMS, load_cameras, load_environment
-from recording import RecordingLimitReached, RecordingStore, load_recording_config
+from recording import RecordingLimitReached, RecordingStore, is_disk_full, load_recording_config
 
 
 STARTUP_TIMEOUT = 10.0
@@ -38,11 +38,17 @@ class VideoProgress:
         self.lock = Lock()
         self.frames = 0
         self.last_frame_at = None
+        self.disk_full = Event()
 
     def read(self, pipe):
         try:
             with pipe:
                 for line in pipe:
+                    diagnostic = line.casefold()
+                    if any(message in diagnostic for message in (
+                        "no space left on device", "disk quota exceeded", "not enough space on the disk",
+                    )):
+                        self.disk_full.set()
                     key, _, value = line.partition("=")
                     if key == "frame" and value.strip().isdecimal():
                         frames = int(value)
@@ -128,15 +134,20 @@ def ingest_once(ffmpeg, camera, stop, *, session=None):
         command.extend(["-f", "null", "-"])
     started = monotonic()
     try:
-        # FFmpeg diagnostics can contain the credentialed URL.
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        # Read recording diagnostics only to classify storage exhaustion.
+        # Raw FFmpeg text can contain the credentialed URL.
+        stderr = subprocess.STDOUT if session else subprocess.DEVNULL
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr,
                                    text=True, encoding="ascii", errors="replace", **child_options)
-    except OSError:
+    except OSError as error:
         if session:
             session.remove_empty_staging()
+            if is_disk_full(error):
+                raise
         return "could not start FFmpeg", False
 
     reader = None
+    progress = None
     try:
         try:
             progress = VideoProgress()
@@ -153,6 +164,8 @@ def ingest_once(ffmpeg, camera, stop, *, session=None):
         while not stop.is_set():
             now = monotonic()
             if session:
+                if progress.disk_full.is_set():
+                    raise RecordingLimitReached("FFmpeg reported a full disk or quota")
                 if now >= capacity_check_at:
                     session.check_capacity()
                     capacity_check_at = now + CAPACITY_CHECK_INTERVAL
@@ -190,10 +203,14 @@ def ingest_once(ffmpeg, camera, stop, *, session=None):
                 try:
                     if not session.publish_next(stopped=True):
                         break
-                except OSError:
+                except OSError as error:
+                    if is_disk_full(error):
+                        raise
                     logging.warning("%s could not publish remaining recording segments", camera.name)
                     break
             session.remove_empty_staging()
+            if progress is not None and progress.disk_full.is_set():
+                raise RecordingLimitReached("FFmpeg reported a full disk or quota")
 
 
 def supervise_camera(ffmpeg, camera, stop, *, store=None):
@@ -209,9 +226,13 @@ def supervise_camera(ffmpeg, camera, stop, *, store=None):
             logging.warning("%s recording paused until restart: %s", camera.name, error)
             stop.wait()
             return
-        except OSError:
+        except OSError as error:
             if store is None:
                 raise
+            if is_disk_full(error):
+                logging.warning("%s recording paused until restart: filesystem full or quota exceeded", camera.name)
+                stop.wait()
+                return
             reason, stable = "recording storage unavailable", False
         if stop.is_set():
             break

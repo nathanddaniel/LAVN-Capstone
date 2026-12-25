@@ -9,6 +9,14 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-25 — Harden recording under RTSP and storage faults
+
+- **Files.** Updated `scripts/ingest_cameras.py`, `scripts/recording.py`, `tests/test_recording.py`, `README.md`, `docs/DEVELOPMENT_HANDOFF.md`, and this changelog. Added `tests/test_recording_faults.py`.
+- **Decision.** Check the complete MP4 video packet table before publication so a readable first packet cannot hide a truncated tail. Detect missing session directories, latch recording pauses on recognized disk-full or quota failures, and keep raw diagnostics private. Preserve independent RTSP supervision and the existing staging layout.
+- **Validation.** On Windows, `py -B -m unittest discover -s tests -v` passed all 37 tests in 76.925 s with FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. For SYS-3 and NET-3, loopback disconnect, silent stall, injected permission error, and forced FFmpeg exit preserved peer publication. Native Windows Ctrl+C and Python-delivered SIGTERM stopped cleanly. The suite decoded 26 clips from before the restart and four after it. Publisher relaunch to publication took 5.500 s. Relay cutoff to the retry log took 6.515 s.
+- **Storage evidence.** The four per-camera budget samples across two loopback runs demonstrated observable pauses without FFmpeg relaunch. Maximum overshoot was 99,604 bytes with a 30,000-byte budget in this fixture. Missing paths, ENOSPC, and corrupted MP4s were tested with temporary storage, mocks, or synthetic media. STO-1 rolling retention and formal VT-2 remain open.
+- **Next.** Supervised Windows recording with the physical cameras and adequate storage headroom. Native POSIX signals, real disk exhaustion, Raspberry Pi operation, and formal V&V were not tested. Production publication validates container and packet structure without decoding every frame.
+
 ### 2026-12-25 — Add Phase 1A local recording
 
 - **Files.** Added `scripts/recording.py` and `tests/test_recording.py`. Updated `scripts/ingest_cameras.py`, `scripts/camera_config.py`, `.env.example`, `README.md`, `docs/DEVELOPMENT_HANDOFF.md`, and this changelog.

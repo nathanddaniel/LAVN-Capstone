@@ -1,6 +1,7 @@
 """Phase 1A recording checks supporting SYS-3, NET-3 and STO-1."""
 
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import io
 import json
 from pathlib import Path
@@ -99,18 +100,25 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(list(session.finalized.iterdir()), [])
         self.assertTrue(outside.is_file())
 
-    def test_probe_checks_codec_duration_and_readable_first_key_packet(self):
+    def test_probe_checks_codec_duration_and_every_packet_extent(self):
         session = self.store.start_session("camera-1")
-        data = {"streams": [{"codec_name": "h264", "duration": "1.2"}],
-                "packets": [{"flags": "K__", "size": "100"}]}
+        candidate = session.staging / "candidate.mp4"
+        candidate.write_bytes(b"x" * 200)
+        data = {"streams": [{"codec_name": "h264", "duration": "1.2", "nb_frames": "2"}],
+                "packets": [{"flags": "K__", "pos": "0", "size": "100"},
+                            {"flags": "___", "pos": "100", "size": "100"}]}
         result = subprocess.CompletedProcess([], 0, json.dumps(data).encode(), b"")
         with patch.object(recording.subprocess, "run", return_value=result) as probe:
-            self.assertTrue(session.is_readable(session.staging / "candidate.mp4"))
-            data["packets"][0]["flags"] = "___"
+            self.assertTrue(session.is_readable(candidate))
+            data["packets"][1]["flags"] = "__C"
             result.stdout = json.dumps(data).encode()
-            self.assertFalse(session.is_readable(session.staging / "candidate.mp4"))
+            self.assertFalse(session.is_readable(candidate))
+            data["packets"][1]["flags"] = "___"
+            data["packets"][1]["size"] = "101"
+            result.stdout = json.dumps(data).encode()
+            self.assertFalse(session.is_readable(candidate))
             probe.side_effect = subprocess.TimeoutExpired("ffprobe", recording.PROBE_TIMEOUT)
-            self.assertFalse(session.is_readable(session.staging / "candidate.mp4"))
+            self.assertFalse(session.is_readable(candidate))
             self.assertEqual(probe.call_args.kwargs["timeout"], recording.PROBE_TIMEOUT)
 
     def test_budget_counts_staged_and_finalized_and_blocks_at_limit(self):
@@ -137,6 +145,17 @@ class RecordingTests(unittest.TestCase):
         peer = self.store.start_session("camera-2")
         peer.check_capacity()
         self.assertTrue(peer.finalized.is_dir())
+
+    def test_missing_session_destination_is_detected_and_recreated(self):
+        session = self.store.start_session("camera-1")
+        peer = self.store.start_session("camera-2")
+        session.finalized.rmdir()
+        with self.assertRaises(FileNotFoundError):
+            session.check_capacity()
+        peer.check_capacity()
+        replacement = self.store.start_session("camera-1")
+        self.assertTrue(replacement.finalized.is_dir())
+        self.assertNotEqual(session.staging, replacement.staging)
 
 
 class RecordingWorkerTests(unittest.TestCase):
@@ -199,6 +218,34 @@ class RecordingWorkerTests(unittest.TestCase):
         process.kill.assert_called_once()
         self.assertTrue(process.stdin.closed)
         self.assertTrue(process.stdout.closed)
+
+    def test_filesystem_write_exhaustion_pauses_without_retry(self):
+        store = Mock()
+        stop = Mock(spec=Event)
+        stop.is_set.return_value = False
+        with patch.object(ingest, "ingest_once", side_effect=OSError(errno.ENOSPC, "private")) as launch, \
+                self.assertLogs(level="WARNING") as logs:
+            ingest.supervise_camera("ffmpeg", self.camera, stop, store=store)
+        self.assertEqual(launch.call_count, 1)
+        stop.wait.assert_called_once_with()
+        self.assertIn("paused until restart", logs.output[-1])
+        self.assertNotIn("private", logs.output[-1])
+
+    def test_ffmpeg_disk_full_diagnostic_pauses_without_logging_raw_text(self):
+        store = Mock()
+        store.start_session.return_value.output_args.return_value = ["segment-%06d.mp4"]
+        store.start_session.return_value.publish_next.return_value = False
+        stop = Mock(spec=Event)
+        stop.is_set.return_value = False
+        process = Mock(stdin=io.StringIO(), stdout=io.StringIO("private: Disk quota exceeded\n"))
+        process.poll.return_value = 1
+        with patch.object(ingest.subprocess, "Popen", return_value=process) as launch, \
+                self.assertLogs(level="WARNING") as logs:
+            ingest.supervise_camera("ffmpeg", self.camera, stop, store=store)
+        launch.assert_called_once()
+        stop.wait.assert_called_once_with()
+        self.assertIn("FFmpeg reported a full disk or quota", logs.output[-1])
+        self.assertNotIn("private", logs.output[-1])
 
 
 FFMPEG = shutil.which("ffmpeg")
@@ -291,6 +338,33 @@ class SyntheticRecordingSmokeTests(unittest.TestCase):
             files = list(session.finalized.glob("*.mp4"))
             self.assertEqual(len(files), 1)
             self.assertTrue(0 < self.check_playback(files[0]) < 6)
+
+    def test_truncated_mp4_with_intact_header_and_first_packet_stays_staged(self):
+        with TemporaryDirectory(prefix="lavn-corruption-") as temporary:
+            root = Path(temporary).resolve()
+            source = root / "synthetic.mp4"
+            self.make_source(source, 6)
+            store = recording.RecordingStore(recording.RecordingConfig(root, 50_000_000, 1), FFPROBE)
+            session = store.start_session("camera-1")
+            candidate = session.staging / "segment-000000.mp4"
+            subprocess.run(
+                [FFMPEG, "-v", "error", "-i", str(source), "-c", "copy", "-movflags", "+faststart",
+                 str(candidate)], check=True, capture_output=True, timeout=10,
+            )
+            self.assertTrue(session.is_readable(candidate))
+            with candidate.open("r+b") as media:
+                media.truncate(candidate.stat().st_size // 2)
+            first_packet = subprocess.run(
+                [FFPROBE, "-v", "error", "-read_intervals", "%+#1", "-show_packets", str(candidate)],
+                check=True, capture_output=True, timeout=5,
+            )
+            self.assertIn(b"[PACKET]", first_packet.stdout)
+            self.assertFalse(first_packet.stderr)
+            (session.staging / "completed.csv").write_text("segment-000000.mp4,0,6\n")
+            with self.assertLogs(level="WARNING"):
+                self.assertTrue(session.publish_next(stopped=True))
+            self.assertTrue(candidate.is_file())
+            self.assertFalse(list(session.finalized.iterdir()))
 
 
 if __name__ == "__main__":

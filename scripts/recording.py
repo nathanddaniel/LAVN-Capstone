@@ -3,6 +3,7 @@
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import json
 import logging
 import math
@@ -60,6 +61,12 @@ def load_recording_config(config):
 
 class RecordingLimitReached(Exception):
     """Leave this recorder paused until the next service start."""
+
+
+def is_disk_full(error):
+    return error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)) or getattr(
+        error, "winerror", None
+    ) in (39, 112, 1295)
 
 
 def is_link(info):
@@ -144,6 +151,8 @@ class RecordingSession:
 
     def check_capacity(self):
         self.store.check_capacity(self.finalized.parent)
+        self.store.check_directory(self.staging)
+        self.store.check_directory(self.finalized)
 
     def output_args(self):
         return [
@@ -188,22 +197,28 @@ class RecordingSession:
 
     def is_readable(self, source):
         try:
+            file_size = source.stat().st_size
             result = subprocess.run(
                 [self.store.ffprobe, "-v", "error", "-select_streams", "v:0",
-                 "-read_intervals", "%+#1", "-show_packets",
-                 "-show_entries", "stream=codec_name,duration:packet=flags,size",
+                 "-show_packets",
+                 "-show_entries", "stream=codec_name,duration,nb_frames:packet=flags,pos,size",
                  "-of", "json", str(source)],
                 capture_output=True, timeout=PROBE_TIMEOUT,
             )
             if result.returncode or result.stderr:
                 return False
             data = json.loads(result.stdout)
-            stream, packet = data["streams"][0], data["packets"][0]
+            stream, packets = data["streams"][0], data["packets"]
             duration = float(stream["duration"])
-            return (
-                stream["codec_name"] == "h264" and math.isfinite(duration) and duration > 0
-                and int(packet["size"]) > 0 and "K" in packet["flags"]
-            )
+            if (stream["codec_name"] != "h264" or not math.isfinite(duration) or duration <= 0
+                    or not packets or len(packets) != int(stream["nb_frames"])
+                    or "K" not in packets[0]["flags"]):
+                return False
+            for packet in packets:
+                position, size = int(packet["pos"]), int(packet["size"])
+                if position < 0 or size <= 0 or position + size > file_size or "C" in packet["flags"]:
+                    return False
+            return True
         except (subprocess.TimeoutExpired, ValueError, KeyError, IndexError, TypeError):
             return False
 
