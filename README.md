@@ -1,6 +1,6 @@
 # LAVN: two-camera ingestion prototype (ELEC 490)
 
-LAVN ingests two Tapo C120 feeds on the local WLAN. This prototype probes both streams and supervises continuous video transport. It does not store footage, run detection, or send notifications.
+LAVN probes and supervises two Tapo C120 feeds on the local WLAN. Phase 1A adds optional local MP4 recording.
 
 ## Run locally
 
@@ -16,6 +16,19 @@ python scripts/ingest_cameras.py --stream stream1
 
 `--stream` overrides `LAVN_STREAM` without editing the file. Without either setting the scripts use `stream1`. The probe reports both cameras' codec, resolution, FFprobe rates, frame count, media-timestamp rate, and whole-probe wall time. The whole-probe rate includes initialization and is not a steady-state delivery measurement. Neither rate establishes packet loss.
 
+### Enable local recording
+
+Create a dedicated directory on a local volume outside Git and cloud-synced folders. Restrict access to the account running ingestion. Set these values in your private environment:
+
+| Setting | Value |
+| --- | --- |
+| `LAVN_RECORD_ENABLED` | `1` enables recording. The default `0` uses the null sink. |
+| `LAVN_RECORD_ROOT` | Existing absolute path to the dedicated recording directory. |
+| `LAVN_RECORD_MAX_BYTES` | Total recording budget in bytes, split equally between the two cameras. Minimum 2. |
+| `LAVN_RECORD_MIN_FREE_BYTES` | Positive free-space floor in bytes for the shared volume. |
+
+Run `python scripts/ingest_cameras.py --stream stream1` with FFmpeg and FFprobe on PATH. Play only files under each camera's `finalized/` directory. The video is copied into H.264 MP4 segments targeting 30 seconds, with cuts at camera keyframes. Each camera pauses until service restart if it reaches its allocation or the volume hits the free-space floor. Keep headroom for writes between checks and shutdown. Phase 1A keeps staged media and finalized recordings for manual review.
+
 ### Run the unit tests
 
 From the repository root with the virtual environment active:
@@ -24,14 +37,14 @@ From the repository root with the virtual environment active:
 python -B -m unittest discover -s tests -v
 ```
 
-The tests use mocks and synthetic inputs and run without cameras, camera credentials, or FFmpeg. See the [development handoff](docs/DEVELOPMENT_HANDOFF.md#reliability-hardening-checks-on-windows) for the reported Windows results and the scope of verification.
+The tests use mocks and synthetic inputs without cameras or credentials. The two recording smoke tests run when FFmpeg and FFprobe are on PATH and require a build with `libx264` for the synthetic source. See the [development handoff](docs/DEVELOPMENT_HANDOFF.md#phase-1a-recording-checks-on-windows) for the Windows results.
 
 ## Ingestion plan
 
 1. Probe each profile on both cameras together. Compare measured geometry and cadence with VT-2; do not assume `stream1` is 1080p just because it is the primary profile.
-2. Each camera has its own FFmpeg process and copies compressed video to a null sink. The watchdog allows 10 s for initial progress and 4 s without advancing progress after that. Recoverable failures retry only the affected camera with backoff capped at 5 s. Ctrl+C (or SIGTERM on the Pi) stops both workers with bounded child and reader waits. If cleanup cannot be confirmed or a worker fails unexpectedly, ingestion exits with an error.
+2. Each camera has its own FFmpeg process and copies compressed video to the configured recording output or null sink. The watchdog allows 10 s for initial progress and 4 s without advancing progress after that. Recoverable failures retry only the affected camera with backoff capped at 5 s. Ctrl+C (or SIGTERM on the Pi) stops both workers with bounded child and reader waits. If cleanup cannot be confirmed or a worker fails unexpectedly, ingestion exits with an error.
 3. On the Pi, run both feeds for a sustained interval. Record steady-state frame delivery and packet loss separately (e.g. a local Wireshark capture with TCP retransmission/sequence analysis; report loss estimates separately from recovered video and interruptions). Temporarily disconnect one camera, verify the other keeps advancing, and measure from actual interruption to the loss log and from restored reachability to advancing video. Repeat for the other camera. Record when the physical link was restored; a camera cannot reconnect while offline.
-4. Next, give capture a local compressed recording sink without making it wait for detection. Evaluate the camera substream versus sampling the primary stream: a substream can cut decoding work, but costs a second camera session and more WLAN traffic. Sample new frames at a configurable target (default 5 fps) and keep only the most recent frame per camera for detection, so slow inference skips old frames rather than slowing capture. Any formal change to the 5 ± 1 fps baseline belongs in the requirements, not just the configuration.
+4. Validate recording through camera disconnects, graceful shutdown, forced termination, and storage faults. Later, evaluate substream or primary sampling for detection with the 5 ± 1 fps baseline. Keep detection independent of capture.
 
 ## Historical camera and RTSP verification
 

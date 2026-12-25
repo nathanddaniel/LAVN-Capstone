@@ -6,10 +6,13 @@ import shutil
 import signal
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+import os
 from threading import Event, Lock, Thread
 from time import monotonic
 
-from camera_config import STREAMS, load_cameras
+from camera_config import STREAMS, load_cameras, load_environment
+from recording import RecordingLimitReached, RecordingStore, load_recording_config
 
 
 STARTUP_TIMEOUT = 10.0
@@ -20,6 +23,8 @@ MAX_RETRY_DELAY = 5.0
 HEARTBEAT_INTERVAL = 30.0
 CHILD_EXIT_TIMEOUT = 2.0
 READER_JOIN_TIMEOUT = 1.0
+RECORDING_GRACE_TIMEOUT = 2.0
+CAPACITY_CHECK_INTERVAL = 1.0
 
 
 class WorkerCleanupError(RuntimeError):
@@ -54,11 +59,24 @@ class VideoProgress:
             return self.frames, self.last_frame_at
 
 
-def cleanup_child(process, reader):
+def request_recording_exit(process):
+    try:
+        if process.poll() is None:
+            process.stdin.write("q\n")
+            process.stdin.flush()
+        process.wait(timeout=RECORDING_GRACE_TIMEOUT)
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def cleanup_child(process, reader, *, recording=False):
     reaped = False
     try:
-        # The null sink has no trailer to finalize. Retry the kill once if the
-        # child's exit could not be confirmed during the first bounded wait.
+        if recording and request_recording_exit(process):
+            reaped = True
+            return
+        # Retry the kill once if the first bounded wait cannot confirm exit.
         for _ in range(2):
             try:
                 process.kill()
@@ -76,6 +94,11 @@ def cleanup_child(process, reader):
         else:
             raise WorkerCleanupError("FFmpeg did not exit after termination") from None
     finally:
+        if recording:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
         if reader is None:
             process.stdout.close()
         else:
@@ -86,19 +109,31 @@ def cleanup_child(process, reader):
                 raise WorkerCleanupError("FFmpeg progress reader did not stop")
 
 
-def ingest_once(ffmpeg, camera, stop):
+def ingest_once(ffmpeg, camera, stop, *, session=None):
     command = [
-        ffmpeg, "-nostdin", "-nostats", "-loglevel", "error",
+        ffmpeg, "-stdin" if session else "-nostdin", "-nostats", "-loglevel", "error",
         "-stats_period", "0.5", "-progress", "pipe:1",
         "-rtsp_transport", "tcp", "-i", camera.url,
-        "-map", "0:v:0", "-c:v", "copy", "-f", "null", "-",
+        "-map", "0:v:0", "-c:v", "copy",
     ]
+    child_options = {}
+    if session:
+        command.extend(session.output_args())
+        child_options.update(stdin=subprocess.PIPE, cwd=session.staging)
+        if os.name == "nt":
+            child_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            child_options["start_new_session"] = True
+    else:
+        command.extend(["-f", "null", "-"])
     started = monotonic()
     try:
         # FFmpeg diagnostics can contain the credentialed URL.
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                   text=True, encoding="ascii", errors="replace")
+                                   text=True, encoding="ascii", errors="replace", **child_options)
     except OSError:
+        if session:
+            session.remove_empty_staging()
         return "could not start FFmpeg", False
 
     reader = None
@@ -114,8 +149,14 @@ def ingest_once(ffmpeg, camera, stop):
         healthy_since = None
         heartbeat_at = None
         last_reported_frames = 0
+        capacity_check_at = started
         while not stop.is_set():
             now = monotonic()
+            if session:
+                if now >= capacity_check_at:
+                    session.check_capacity()
+                    capacity_check_at = now + CAPACITY_CHECK_INTERVAL
+                session.publish_next()
             frames, last_frame_at = progress.snapshot()
             stable = (healthy_since is not None and last_frame_at is not None
                       and last_frame_at - healthy_since >= STABLE_AFTER)
@@ -141,13 +182,37 @@ def ingest_once(ffmpeg, camera, stop):
             stop.wait(POLL_INTERVAL)
         return "stopped", False
     finally:
-        cleanup_child(process, reader)
+        cleanup_child(process, reader, recording=session is not None)
+        if session:
+            # Normally one open segment remains at shutdown. Bound final probe
+            # work if more completed entries are still in the manifest.
+            for _ in range(2):
+                try:
+                    if not session.publish_next(stopped=True):
+                        break
+                except OSError:
+                    logging.warning("%s could not publish remaining recording segments", camera.name)
+                    break
+            session.remove_empty_staging()
 
 
-def supervise_camera(ffmpeg, camera, stop):
+def supervise_camera(ffmpeg, camera, stop, *, store=None):
     retry_delay = 1.0
     while not stop.is_set():
-        reason, stable = ingest_once(ffmpeg, camera, stop)
+        try:
+            if store is None:
+                reason, stable = ingest_once(ffmpeg, camera, stop)
+            else:
+                session = store.start_session(camera.name)
+                reason, stable = ingest_once(ffmpeg, camera, stop, session=session)
+        except RecordingLimitReached as error:
+            logging.warning("%s recording paused until restart: %s", camera.name, error)
+            stop.wait()
+            return
+        except OSError:
+            if store is None:
+                raise
+            reason, stable = "recording storage unavailable", False
         if stop.is_set():
             break
         if stable:
@@ -157,7 +222,7 @@ def supervise_camera(ffmpeg, camera, stop):
         retry_delay = min(retry_delay * 2, MAX_RETRY_DELAY)
 
 
-def run_workers(ffmpeg, cameras):
+def run_workers(ffmpeg, cameras, *, store=None):
     stop = Event()
     shutdown_requested = False
 
@@ -170,13 +235,14 @@ def run_workers(ffmpeg, cameras):
     try:
         for sig in previous_handlers:
             signal.signal(sig, request_shutdown)
+        worker_target = partial(supervise_camera, store=store) if store else supervise_camera
         with ThreadPoolExecutor(max_workers=len(cameras)) as executor:
             workers = {}
             try:
                 for camera in cameras:
                     if shutdown_requested:
                         break
-                    workers[executor.submit(supervise_camera, ffmpeg, camera, stop)] = camera
+                    workers[executor.submit(worker_target, ffmpeg, camera, stop)] = camera
                 while not shutdown_requested and not any(worker.done() for worker in workers):
                     stop.wait(POLL_INTERVAL)
             finally:
@@ -210,16 +276,29 @@ def main():
     parser.add_argument("--stream", choices=STREAMS, help="Override LAVN_STREAM for this run")
     args = parser.parse_args()
     try:
-        stream, cameras = load_cameras(args.stream)
+        config = load_environment()
+        stream, cameras = load_cameras(args.stream, config=config)
+        recording = load_recording_config(config)
     except ValueError as error:
         parser.error(str(error))
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         parser.error("FFmpeg was not found on PATH")
+    ffmpeg = os.path.abspath(ffmpeg)
+    store = None
+    if recording:
+        ffprobe = shutil.which("ffprobe")
+        if not ffprobe:
+            parser.error("FFprobe is required for recording mode")
+        try:
+            store = RecordingStore(recording, os.path.abspath(ffprobe))
+        except OSError:
+            parser.error("Could not open the recording root")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    logging.info("Starting two RTSP/TCP /%s workers; discarding video output", stream)
-    return run_workers(ffmpeg, cameras)
+    logging.info("Starting two RTSP/TCP /%s workers in %s mode", stream,
+                 "recording" if store else "null-sink")
+    return run_workers(ffmpeg, cameras, store=store)
 
 
 if __name__ == "__main__":

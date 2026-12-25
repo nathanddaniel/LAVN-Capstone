@@ -9,6 +9,14 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-25 — Add Phase 1A local recording
+
+- **Files.** Added `scripts/recording.py` and `tests/test_recording.py`. Updated `scripts/ingest_cameras.py`, `scripts/camera_config.py`, `.env.example`, `README.md`, `docs/DEVELOPMENT_HANDOFF.md`, and this changelog.
+- **Decision.** Reuse one supervised FFmpeg child per camera and preserve null mode. Record video-only MP4 at a 30 s target with stream copy. Publish manifest-confirmed H.264 segments after a bounded FFprobe check. Divide the finite byte budget equally between the cameras so one recorder cannot consume the other's allocation. Pause on capacity limits and retain footage for manual review.
+- **Traceability.** Supports SYS-1/SYS-2 local storage, SYS-3 concurrent ingestion and NET-3 recovery foundations. Provides the recording foundation for CLP-1 / VT-5 and STO-1 / VT-6. Acceptance criteria are unchanged.
+- **Validation.** On Windows with WinGet FFmpeg and FFprobe 9.1 on PATH, `py -B -m unittest discover -s tests -v` passed 31 tests with zero failures or skips in 4.270 s. Two workers each produced fully decodable H.264 MP4 files of 32.0 s, 28.0 s, and 6.0 s from a synthetic 66 s source. A separate paced synthetic run confirmed graceful-stop publication. Both CLI help checks passed.
+- **Limitations and follow-up.** Live camera, RTSP fault drills for the recording mode, Raspberry Pi 5, and formal V&V were not run. Forced stops can leave unreadable tails in staging. Capacity checks are sampled and can overshoot. Phase 1B should exercise abrupt disconnect, stalled RTSP, OS-level shutdown, filesystem errors and quota behavior, and measure bitrate and storage demand.
+
 ### 2026-12-25 — Harden P1 ingestion worker cleanup and fault isolation
 
 - **Files changed.** Modified `scripts/ingest_cameras.py` and added `tests/test_ingest_cameras.py` in commit `8708dce`.

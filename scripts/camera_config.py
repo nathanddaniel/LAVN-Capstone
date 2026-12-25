@@ -17,8 +17,13 @@ class Camera:
     url: str = field(repr=False)
 
 
-def load_cameras(stream_override=None):
-    config = {**dotenv_values(ENV_FILE, encoding="utf-8-sig", interpolate=False), **os.environ}
+def load_environment():
+    return {**dotenv_values(ENV_FILE, encoding="utf-8-sig", interpolate=False), **os.environ}
+
+
+def load_cameras(stream_override=None, *, config=None):
+    if config is None:
+        config = load_environment()
     stream = stream_override or config.get("LAVN_STREAM", "stream1")
     if stream not in STREAMS:
         raise ValueError("LAVN_STREAM must be stream1 or stream2")
