@@ -1,8 +1,8 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status:** Two-camera RTSP ingestion prototype. Both physical cameras were tested concurrently on Windows. Target-platform and formal requirements verification remain open.
+**Status:** Prototype P1 has two-camera RTSP ingestion with bounded child cleanup and independent camera retries. Both physical cameras previously streamed concurrently on Windows. The hardened implementation has Windows unit-test and local subprocess smoke-test evidence. Live-camera testing of that implementation, Raspberry Pi bring-up, and formal verification remain open.
 
-**Evidence:** The tracked source and README establish current behavior and recorded results. Codex terminal output provides the exact Windows live-test and synthetic-test observations below. The earlier VLC and primary-stream results came from the project handoff and were not independently rerun during this Codex work. The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, is the requirements baseline. No new hardware test was run to prepare this report.
+**Evidence:** Current behavior is based on the tracked source and tests. The [changelog](CHANGELOG.md) records the reported Windows hardening checks. Earlier VLC and primary-stream results came from the project handoff, and the remaining Windows camera and loopback observations came from the original prototype test output. The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
 ## 1. Project Overview
 
@@ -20,14 +20,28 @@ Current path: **cameras → RTSP/TCP → two independent FFmpeg workers → null
 | --- | --- |
 | [scripts/camera_config.py](../scripts/camera_config.py) | Reads the existing root `.env` independently of the working directory. Environment variables override file values; explicit `--stream` wins over `LAVN_STREAM`, with `stream1` as the fallback when neither is set. Validates the two sets of required fields and IP literals, percent-encodes the credential fields without dotenv interpolation, and constructs port-554 RTSP URLs. Both cameras use the selected profile. |
 | [scripts/probe_cameras.py](../scripts/probe_cameras.py) | Replaces the earlier interactive/hard-coded probe. Runs one FFprobe subprocess per camera in parallel over TCP, requests a media interval (15 s by default), selects the first video track, and returns JSON with codec, dimensions, rates, frame count, and monotonic whole-probe time. It calculates an optional timestamp rate only when a complete, ordered, nonzero-span timestamp sequence is available. Timeout is the requested interval plus 30 s; either feed failing produces a nonzero script exit. |
-| [scripts/ingest_cameras.py](../scripts/ingest_cameras.py) | Runs one FFmpeg child per camera, maps only the first video track, stream-copies to a null sink, and consumes the progress pipe. Each worker keeps a frame counter and last-progress time, not a frame queue. It restarts only the affected child when it exits or stops advancing. |
+| [scripts/ingest_cameras.py](../scripts/ingest_cameras.py) | Runs one FFmpeg child per camera and copies the first video track to a null sink. Each worker tracks frame count and the last advancing progress report. Recoverable failures retry only the affected camera. |
+| [tests/test_ingest_cameras.py](../tests/test_ingest_cameras.py) | Standard-library unit tests for SYS-3 / NET-3 worker behavior, using mocks and synthetic inputs without physical cameras or credentials. |
 | [README.md](../README.md), [.env.example](../.env.example), [.gitignore](../.gitignore), [requirements.txt](../requirements.txt) | Run instructions, tests and traceability; variable-name template with no camera credentials; exclusions for the private environment file, virtual environment, caches and recordings; dependency pin range `python-dotenv>=1.0,<2`. |
 
-**Supervisor behavior:** FFmpeg reports progress about every 0.5 s; Python polls every 0.25 s. There is a 10 s initial-progress timeout and a 4 s steady-state no-progress threshold. Retries back off 1, 2, 4, then at most 5 s between attempts; an attempt with at least 10 s of advancing video resets the delay. Normal console heartbeats are every 30 s when frame counts advance. Shutdown signals both workers and stops their child processes; forced termination is appropriate for the null sink but is not a recording finalization strategy.
+**Camera-local recovery.** FFmpeg reports progress about every 0.5 s and Python polls every 0.25 s. The watchdog allows 10 s for initial progress and 4 s without progress after startup. A child launch failure, child exit, progress reader startup or pipe failure, or watchdog timeout retries only the affected camera. Retry delays are 1, 2, 4, then 5 s, with a reset to 1 s after an attempt with at least 10 s of advancing video. Healthy workers report advancing frame counts every 30 s.
 
-**Exercised:** Configuration against the populated local file; concurrent Windows probing and ingest; independent stall/recovery and cleanup in the synthetic fixture. **Not implemented:** retaining or serving media, audio ingest, sampler or model adapter, event pipeline, alerts, authentication, dashboard, or a Pi service unit. No persistent automated test suite or RTSP fixture is tracked.
+**Child cleanup and service shutdown.** Cleanup covers reader initialization and startup as soon as FFmpeg has been launched. The worker force-terminates the child and waits up to 2 s, repeating the termination and wait once if the first wait times out. A started reader owns and closes its pipe, and the worker waits up to 1 s to join it. The worker closes the pipe itself if the reader never started. Ctrl+C (SIGINT) and SIGTERM request a shared stop that also interrupts retry waits. The CLI exits with status 0 after a clean signal-driven shutdown. If the child cannot be reaped, the reader remains alive after the join, or a worker fails unexpectedly, the CLI stops the peer and reports failure with exit status 1. Forced termination is suitable for the current null sink. Recording will require a separate finalization strategy.
 
-## 3. Camera and RTSP Testing
+**Deferred capabilities.** Media retention and serving, audio ingest, detection sampling and model adapters, events and alerts, authentication, the dashboard, and a Pi service unit remain unimplemented.
+
+## 3. Implementation Checks and Historical Camera Testing
+
+### Reliability hardening checks on Windows
+
+| Check | Reported result | Evidence and limits |
+| --- | --- | --- |
+| SYS-3 / NET-3 unit tests | **17 passed, zero failures** in 1.113 s using `py -B -m unittest discover -s tests -v`. | [Tracked tests](../tests/test_ingest_cameras.py) cover reader initialization, startup and pipe failure, child launch and exit, initial and stalled progress, bounded cleanup, retry and cancellation, signal handling, and isolation of a retrying camera from its healthy peer. These tests use mocks and synthetic inputs. |
+| Local subprocess smoke test | **Passed.** Two real local Python child processes were reaped and both progress pipes closed. One child reported progress before cancellation. The other exercised an injected reader startup failure. | A temporary Windows harness substituted local child processes for FFmpeg. The hardening task output reported both cases. This test exercised OS process and pipe cleanup without RTSP traffic. |
+
+The hardening task also reported passing `--help` checks for both ingestion and probe CLIs. Live-camera tests of the hardened build, Raspberry Pi OS smoke testing, and formal VT-2 were not run.
+
+### Historical camera and RTSP tests before hardening
 
 The tests used locally configured IP addresses and Tapo Camera Accounts. The current tools use RTSP/TCP on port 554; `/stream1` is the primary profile and `/stream2` the secondary. The private file is not needed to understand these results.
 
@@ -63,7 +77,7 @@ The tests used locally configured IP addresses and Tapo Camera Accounts. The cur
 | SYS-3 / VT-1 | Concurrent streams from at least two wireless ONVIF cameras over the local WLAN | **Partially demonstrated:** dual RTSP feeds ingested on Windows; ONVIF discovery, the target Pi, and operation without external services were not verified. |
 | NET-1 / VT-2 | 1920×1080 primary, 20 ± 2 fps, ≤1% sustained packet loss | **Not verified:** prior primary geometry differs from the baseline; its reported rate is not sustained delivery evidence. Secondary results do not satisfy a primary-stream requirement. No packet-loss measurement. |
 | NET-2 / VT-2 | Decimated detection input at 5 ± 1 fps per VT-2 | **Not implemented:** no sampler or detection input. Verify actual rate and frame age under concurrent capture/model load. |
-| NET-3 / VT-2 | Re-establish a lost stream within 30 s | **Mechanism demonstrated in simulation only:** repeat physical disruptions for both cameras on the Pi and document outage/restoration timestamps. The blueprint risk discussion also mentions a loss alert within 5 s; prototype local logging is not a user alert. |
+| NET-3 / VT-2 | Re-establish a lost stream within 30 s | **Partially demonstrated:** the earlier Windows RTSP simulation exercised stall recovery. The hardened worker passed mocked lifecycle and isolation tests and a local process-cleanup smoke test. Physical recovery on the Pi and formal VT-2 timing remain untested. The blueprint risk discussion separately mentions a 5 s loss alert. The prototype reports local console health only. |
 | SYS-4, DET-3 / VT-4; DET-1 / VT-3 | Selectable models through a common adapter; default-model benchmark. Table 4 summarizes ≥90% true positives; Table 1 includes a ±5% expression. | **Deferred:** implement/test default and alternative models without engine changes; confirm benchmark acceptance interpretation before formal sign-off. §4 specifies 100 pre-labeled clips. |
 | CLP-1 / VT-5; STO-1 / VT-6 | 2 ± 1-minute event clips including pre-roll; seven-day rolling retention within stated tolerance | **Deferred:** no persistent media, buffers, event clips, or retention. |
 | SYS-1, SYS-2, SEC-2 / VT-8 | On-prem processing/storage, no video sent to internet-hosted services, authenticated dashboard | **Design direction only:** prototype reads local streams and discards output; no deployment egress or authentication test. |
@@ -71,23 +85,26 @@ The tests used locally configured IP addresses and Tapo Camera Accounts. The cur
 
 ## 6. Current Repository State
 
-**Snapshot before report creation:** Branch `main`, HEAD `120c6c6bb54339cbeb8bccff606945ba75f0b9ce` — “Implemented the camera ingestion raw stream functionality.” No staged, modified tracked, or untracked nonignored files were reported. The only working-tree addition from this handoff task is this untracked report; it was not staged or committed.
+**Implementation baseline for this handoff.** The reliability hardening and its tests are tracked on `main` in commit `8708dce`. That commit also tracks the mandatory development documentation policy in `AGENTS.md` and creates the engineering changelog.
 
 ```text
 LAVN/
   .env.example                     # tracked names/template only
   .gitignore
   .vscode/settings.json
-  Agents.md                        # present; empty at inspection
+  AGENTS.md
   README.md
   requirements.txt
   docs/
     _ELEC490_Group1_ProjectBlueprint.pdf
-    DEVELOPMENT_HANDOFF.md         # this report, untracked
+    DEVELOPMENT_HANDOFF.md
+    CHANGELOG.md
   scripts/
     camera_config.py
     probe_cameras.py
     ingest_cameras.py
+  tests/
+    test_ingest_cameras.py
 ```
 
 The local `.env`, `.venv/`, and Python caches are ignored; `recordings/` is also excluded by policy. Provide the existing private camera settings separately on the Pi, not through Git. Install FFmpeg and FFprobe on PATH (on Raspberry Pi OS: `sudo apt install ffmpeg`). With the target virtual environment activated:
@@ -99,7 +116,7 @@ python scripts/probe_cameras.py --stream stream1 --duration 60
 python scripts/ingest_cameras.py --stream stream1
 ```
 
-The 60 s primary probe and continuous primary CLI command above are recommended next runs, not evidence that they already ran. Use Ctrl+C to stop the foreground supervisor.
+The 60 s primary probe and continuous primary run are proposed for Pi bring-up. Stop the foreground supervisor with Ctrl+C, or send SIGTERM on Raspberry Pi OS. The unit-test command is in the [README](../README.md#run-the-unit-tests).
 
 ## 7. Problems and Unresolved Questions
 
@@ -107,6 +124,7 @@ The 60 s primary probe and continuous primary CLI command above are recommended 
 - Why did the live secondary probes omit the timestamp-derived rate: incomplete timestamps, out-of-order values, or another validation condition? The retained output does not distinguish these cases. Use a sanitized instrumented test if the timestamp behavior matters.
 - Define “sustained packet loss” operationally before VT-2: specify capture point, denominator, time window, and whether the metric counts TCP retransmissions or another agreed network-layer event. Report transport retransmission, visible frame gaps, and application outages separately; none can be inferred from an average FPS.
 - Evaluate false-stall risk from keyframe wait, buffering, jitter, or slow reconnects; FFmpeg progress is sampled, not a per-frame arrival timestamp. Current generic errors cannot distinguish many authentication, network, and media failures. Confirm the restart/shutdown path on Raspberry Pi OS.
+- Verify on the Pi that signal-driven shutdown reaps both FFmpeg children. The CLI reports a failure if it cannot confirm cleanup, and bounded waits cannot guarantee an OS-level process exit.
 - Check actual Pi resources, bitrate, usable storage capacity, and write endurance before promising retention. The blueprint's storage sizing assumes approximately 2 Mb/s per primary stream; present camera bitrate is unmeasured. Define retention/deletion behavior and crash-safe segment finalization before enabling unattended writes.
 - Decide what ONVIF functionality is required in the shipped product versus tested for VT-1, and how offline/local-only operation, access control, and notification delivery will be verified.
 
@@ -114,7 +132,7 @@ The 60 s primary probe and continuous primary CLI command above are recommended 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | Bring up both cameras on the Pi using the existing tools; confirm camera mapping, both profiles, ONVIF discovery, and native 1080p feasibility. | Reproducible dual-camera run on Pi; record actual profile, codec, and post-startup rate per feed. Record any NET-1 profile mismatch as open rather than waiving it. |
+| 1 | Run a supervised dual-camera Pi smoke test. Confirm camera mapping, both profiles, ONVIF discovery, and native 1080p feasibility. | Record actual profile, codec, and post-startup rate per feed. Verify both children exit on Ctrl+C and on a separate SIGTERM run. Keep any NET-1 profile mismatch open. |
 | 2 | Run a sustained baseline and controlled failure drills after Pi bring-up. Agree on the VT-2 loss methodology first. | Measure both primaries simultaneously against 18–22 fps and ≤1% sustained loss at the required profile. Interrupt each camera separately, verify the unaffected feed continues, and record outage onset, local loss detection, restoration of reachability, and first advancing video. Test the 30 s recovery criterion with a documented outage protocol, and evaluate the 5 s loss-report target separately. |
 | 3 | Add a local compressed recording sink after capture behavior is understood. | Both cameras produce playable timestamped segments; shutdown, restart, and one-camera outages do not corrupt finalized segments, stall the other stream, or leave disk use unbounded. Measure bitrate and storage demand before retention sign-off. |
 | 4 | Prototype the detector input separately from recording, then define the common model adapter. | Verify a configurable 5 fps default reaches 4–6 fps at the actual detection input under supported concurrent load; show bounded frame age and no slowdown of capture when a model is slow. Compare primary sampling with the secondary source and test two compatible models. |

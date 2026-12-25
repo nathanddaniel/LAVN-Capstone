@@ -9,6 +9,15 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-25 — Harden P1 ingestion worker cleanup and fault isolation
+
+- **Files changed.** Modified `scripts/ingest_cameras.py` and added `tests/test_ingest_cameras.py` in commit `8708dce`.
+- **Rationale and change.** A progress-reader startup failure could bypass FFmpeg cleanup, and an exception escaping one worker could stop both cameras. Cleanup now covers reader startup, bounds child waits and reader joins, and retries recoverable failures on the affected camera with the existing backoff. SIGINT and SIGTERM use a shared stop path. Unconfirmed cleanup or an unexpected worker failure stops the service with a nonzero exit.
+- **Traceability.** SYS-3 / VT-1 for concurrent ingestion and camera fault isolation. NET-3 / VT-2 for stream recovery. Formal acceptance criteria are unchanged.
+- **Validation.** On Windows, `py -B -m unittest discover -s tests -v` reported 17 passing tests, zero failures, and 1.113 s elapsed. A separate local Python subprocess smoke test confirmed that two children were reaped and their pipes closed after cancellation or injected reader startup failure. Both ingestion and probe `--help` checks passed.
+- **Remaining limitations.** Live-camera tests of the hardened build, Raspberry Pi OS tests, and formal VT-2 were not run. Verify physical-camera recovery, watchdog behavior, and signal-driven cleanup on the Pi. Credentials in child process arguments remain visible to authorized local process inspection.
+- **Documentation.** This synchronization updates `docs/DEVELOPMENT_HANDOFF.md`, `docs/CHANGELOG.md`, and `README.md` with the reported verification and current operating behavior.
+
 ### 2026-12-25 — Establish mandatory development documentation policy
 
 - **Type:** Documentation/process change; no application behavior changed.

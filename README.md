@@ -16,14 +16,24 @@ python scripts/ingest_cameras.py --stream stream1
 
 `--stream` overrides `LAVN_STREAM` without editing the file. Without either setting the scripts use `stream1`. The probe reports both cameras' codec, resolution, FFprobe rates, frame count, media-timestamp rate, and whole-probe wall time. The whole-probe rate includes initialization and is not a steady-state delivery measurement. Neither rate establishes packet loss.
 
+### Run the unit tests
+
+From the repository root with the virtual environment active:
+
+```text
+python -B -m unittest discover -s tests -v
+```
+
+The tests use mocks and synthetic inputs and run without cameras, camera credentials, or FFmpeg. See the [development handoff](docs/DEVELOPMENT_HANDOFF.md#reliability-hardening-checks-on-windows) for the reported Windows results and the scope of verification.
+
 ## Ingestion plan
 
 1. Probe each profile on both cameras together. Compare measured geometry and cadence with VT-2; do not assume `stream1` is 1080p just because it is the primary profile.
-2. Keep one FFmpeg process per camera. Stream-copy video to a null output for this milestone: compressed video is continuously consumed, but not decoded or saved. Monitor advancing video frames, not just a running process. The watchdog allows 10 s for initial video and 4 s without reported progress after that; retries back off to at most 5 s between attempts. It does not restart the other feed. Stop both with Ctrl+C (or SIGTERM on the Pi).
+2. Each camera has its own FFmpeg process and copies compressed video to a null sink. The watchdog allows 10 s for initial progress and 4 s without advancing progress after that. Recoverable failures retry only the affected camera with backoff capped at 5 s. Ctrl+C (or SIGTERM on the Pi) stops both workers with bounded child and reader waits. If cleanup cannot be confirmed or a worker fails unexpectedly, ingestion exits with an error.
 3. On the Pi, run both feeds for a sustained interval. Record steady-state frame delivery and packet loss separately (e.g. a local Wireshark capture with TCP retransmission/sequence analysis; report loss estimates separately from recovered video and interruptions). Temporarily disconnect one camera, verify the other keeps advancing, and measure from actual interruption to the loss log and from restored reachability to advancing video. Repeat for the other camera. Record when the physical link was restored; a camera cannot reconnect while offline.
 4. Next, give capture a local compressed recording sink without making it wait for detection. Evaluate the camera substream versus sampling the primary stream: a substream can cut decoding work, but costs a second camera session and more WLAN traffic. Sample new frames at a configurable target (default 5 fps) and keep only the most recent frame per camera for detection, so slow inference skips old frames rather than slowing capture. Any formal change to the 5 ± 1 fps baseline belongs in the requirements, not just the configuration.
 
-## Verification to date
+## Historical camera and RTSP verification
 
 Windows loopback test (synthetic H.264 RTSP publishers, not C120 results): the probe measured 320×180 at 20 fps and 256×144 at 15 fps, matching the generated feeds. Interrupting video on one connection without closing its socket triggered a loss log after 4.44 s; it resumed 3.81 s after video was made available again. The other stream kept advancing, and both workers stopped cleanly. These timings do not certify recovery over the WLAN.
 
