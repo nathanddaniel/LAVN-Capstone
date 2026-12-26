@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-25 — Validate bilateral physical-camera disconnection and automatic recovery
+
+- **Activity.** Verification and documentation. Updated the handoff, README, and changelog. No application code changed.
+- **Configuration.** Two physical Tapo C120 cameras recorded concurrently over RTSP/TCP `/stream1` on the Windows development laptop. One camera was power-cycled per run.
+- **Results.** Camera 01 logged unavailable 6.967 s after power removal and resumed streaming 24.669 s after power restoration. Camera 02 took 5.889 s and 23.774 s, respectively. In each run, the peer continued reporting frame progress, recovery required no application restart, one finalized post-recovery MP4 passed strict FFmpeg decoding with exit code `0`, and ingestion shut down gracefully.
+- **Traceability and limits.** The runs provide partial functional evidence for SYS-3 / VT-1 and NET-3 / VT-2. Both unavailable-log intervals exceeded the 5 s loss-report target, whose acceptance definition remains open. RTSP port reachability, peer archive continuity, and Pi 5 recovery remain unverified. NET-1's resolution mismatch, uneven recorded cadence, and the STO-1 / VT-6 storage-budget bound remain open.
+
 ### 2026-12-25 — Verify the first live recordings and investigate FFmpeg DTS warnings
 
 - **Activity.** Verification and documentation. Updated `docs/DEVELOPMENT_HANDOFF.md`, `README.md`, and this changelog.

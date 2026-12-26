@@ -56,7 +56,7 @@ Use this command to check a finalized recording:
 ffmpeg -nostdin -v error -xerror -err_detect explode -i "PATH_TO_RECORDING.mp4" -map 0:v:0 -fps_mode:v passthrough -enc_time_base:v demux -f null -
 ```
 
-The earlier bare `-f null -` check rounded distinct decoded-frame timestamps onto the same output tick and reported DTS errors. The command above keeps the input time base and checks decoding. Real-time frame delivery and packet loss require separate measurements. See the [development handoff](docs/DEVELOPMENT_HANDOFF.md#offline-dts-investigation-and-decode-procedure) for the packet, seeking, and segment assembly results.
+The earlier bare `-f null -` check rounded distinct decoded-frame timestamps onto the same output tick and reported DTS errors. The command above keeps the input time base. Exit code `0` means the decode check completed successfully. Recording continuity, wall-clock timing, real-time delivery, and packet loss require separate checks. See the [development handoff](docs/DEVELOPMENT_HANDOFF.md#offline-dts-investigation-and-decode-procedure) for the packet, seeking, and segment assembly results.
 
 ## Historical camera and RTSP verification
 
@@ -82,5 +82,5 @@ In a separate 40 s run of both ingestion workers, the FFmpeg video frame counter
 | SYS-3 / VT-1 | Both physical `/stream1` feeds recorded concurrently on Windows. ONVIF discovery and simultaneous ingestion on the Pi remain unverified. |
 | NET-1 / VT-2 | Target: 1920×1080 at 18–22 fps and ≤1% sustained packet loss. The Windows recording trial observed 2560×1440. Supported native 1080p, sustained real-time delivery, and packet loss remain to be verified. |
 | NET-2 / VT-2 | `/stream2` characterization is useful for choosing a source but is not a test of the detection input. Verify the actual sampler output meets 5 ± 1 fps under load. |
-| NET-3 / VT-2 | Blueprint target: reconnect within 30 s. The risk discussion also calls for a loss alert within 5 s. The prototype logs local health transitions. The Windows live trial did not interrupt either camera, and physical recovery timing remains open. |
+| NET-3 / VT-2 | In two later Windows power-cycle trials, each camera recovered automatically while its peer kept reporting frame progress. Both resumed streaming within 30 s of manual power restoration, and both unavailable logs came after the separate 5 s target. RTSP reachability and Pi 5 recovery timing remain unverified. [Recovery test details](docs/DEVELOPMENT_HANDOFF.md#december-25-2026-physical-camera-recovery-tests-on-windows) |
 | DET-3 / VT-3, VT-4 | Deferred: prove selectable models work through one adapter without engine code changes. No model dependency in ingestion. |
