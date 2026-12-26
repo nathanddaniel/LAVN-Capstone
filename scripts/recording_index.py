@@ -1,11 +1,10 @@
-"""Offline SQLite inventory of finalized recordings. It never writes video."""
+"""Local SQLite inventory and incremental reconciliation of finalized recordings."""
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
-from decimal import Decimal, InvalidOperation
 from enum import Enum
-import json
 import math
+import os
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
@@ -13,14 +12,17 @@ import sqlite3
 import stat
 import subprocess
 
-from recording import PROBE_TIMEOUT, REPO_ROOT, is_link
+from recording import (
+    PACKET_PROBE_ARGS, PROBE_TIMEOUT, REPO_ROOT, PublishedRecording, StructuralEvidence,
+    duration_microseconds, file_snapshot, is_link, structural_duration,
+)
 from recording_metadata import (
     Confidence, RecordingSession, RecordingTime, SegmentMetadata, TimingIssue,
-    TimingSource, parse_manifest_prefix,
+    TimingSource, parse_manifest_prefix, parse_manifest_row,
 )
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 APPLICATION_ID = 0x4C41564E
 CAMERAS = ("LAVN-Camera-01", "LAVN-Camera-02")
 INDEX_ALLOWANCE = 96 * 1024**2
@@ -52,6 +54,7 @@ CREATE TABLE recordings (
     codec TEXT,
     size_bytes INTEGER CHECK(size_bytes IS NULL OR (typeof(size_bytes) = 'integer' AND size_bytes >= 0)),
     validation_state TEXT NOT NULL CHECK(validation_state IN ('valid', 'missing', 'invalid', 'unverified')),
+    file_snapshot TEXT,
     PRIMARY KEY(camera_id, session_id, segment_seq),
     CHECK((media_start_us IS NULL AND media_end_us IS NULL) OR
           (typeof(media_start_us) = 'integer' AND typeof(media_end_us) = 'integer' AND
@@ -99,11 +102,16 @@ class IndexUnavailable(OSError):
     """The expected archive volume or index storage is unavailable."""
 
 
+class ReconciliationBusy(IndexUnavailable):
+    """Another offline or live indexer is scanning this archive."""
+
+
 class RecordingChanged(IndexUnavailable):
     """A candidate was replaced while it was being inspected."""
 
 
 class ValidationState(str, Enum):
+    """VALID records passed structural packet-table checks."""
     VALID = "valid"
     MISSING = "missing"
     INVALID = "invalid"
@@ -197,8 +205,15 @@ def _file_identity(info):
     return info.st_dev, info.st_ino
 
 
-def _snapshot(info):
-    return (*_file_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+def _snapshot_key(snapshot):
+    return ":".join(map(str, snapshot))
+
+
+def _supported_offsets(row, duration):
+    if row and (row.media_end_us < 2**63
+                and abs(row.media_end_us - row.media_start_us - duration) <= MEDIA_TOLERANCE_US):
+        return row.media_start_us, row.media_end_us
+    return None, None
 
 
 def _check_integer_range(*values):
@@ -248,6 +263,9 @@ class RecordingIndex:
             ).fetchone():
                 connection.execute(SCHEMA)
                 connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            elif self._schema_identity(connection) == (1, APPLICATION_ID):
+                connection.execute("ALTER TABLE recordings ADD COLUMN file_snapshot TEXT")
                 connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             else:
                 self._check_schema(connection)
@@ -342,7 +360,11 @@ class RecordingIndex:
 
     @staticmethod
     def _get(connection, identity):
-        return _from_row(connection.execute(f"SELECT * FROM recordings WHERE {KEY_WHERE}", identity.key()).fetchone())
+        return _from_row(RecordingIndex._get_row(connection, identity))
+
+    @staticmethod
+    def _get_row(connection, identity):
+        return connection.execute(f"SELECT * FROM recordings WHERE {KEY_WHERE}", identity.key()).fetchone()
 
     def get_recording(self, camera_id, session_id, segment_seq) -> RecordingRecord | None:
         self._check_camera(camera_id)
@@ -373,33 +395,18 @@ class RecordingIndex:
                 stream.read(1)
             result = subprocess.run(
                 [self.ffprobe, "-v", "error", "-protocol_whitelist", "file", "-f", "mov",
-                 "-enable_drefs", "0", "-select_streams", "v:0", "-show_packets",
-                 "-show_entries", "stream=codec_name,duration,nb_frames:packet=flags,pos,size",
-                 "-of", "json", str(path)],
+                 "-enable_drefs", "0", *PACKET_PROBE_ARGS, str(path)],
                 capture_output=True, timeout=PROBE_TIMEOUT,
             )
         except (OSError, subprocess.TimeoutExpired):
             return ValidationState.UNVERIFIED, None
-        if not result.returncode and not result.stderr:
-            try:
-                data = json.loads(result.stdout)
-                stream, packets = data["streams"][0], data["packets"]
-                duration = Decimal(stream["duration"]) * 1_000_000
-                if (stream["codec_name"] == "h264" and duration.is_finite() and 0 < duration < 2**63
-                        and duration == duration.to_integral_value() and packets
-                        and len(packets) == int(stream["nb_frames"]) and "K" in packets[0]["flags"]):
-                    for packet in packets:
-                        position, packet_size = int(packet["pos"]), int(packet["size"])
-                        if position < 0 or packet_size <= 0 or position + packet_size > size or "C" in packet["flags"]:
-                            break
-                    else:
-                        return ValidationState.VALID, int(duration)
-            except (InvalidOperation, ValueError, KeyError, IndexError, TypeError):
-                pass
+        duration = structural_duration(result, size)
+        if duration is not None and (microseconds := duration_microseconds(duration)) is not None:
+            return ValidationState.VALID, microseconds
         return ValidationState.INVALID, None
 
     def _verify_snapshot(self, relative_path, expected):
-        if _snapshot(self._safe_file(relative_path)[1]) != expected:
+        if file_snapshot(self._safe_file(relative_path)[1]) != expected:
             raise RecordingChanged("recording changed during inspection")
 
     @staticmethod
@@ -434,7 +441,7 @@ class RecordingIndex:
         if file_info.relative_path != identity.relative_path:
             raise UnsafeRecordingPath("recording path does not match its finalized segment identity")
         path, info = self._safe_file(identity.relative_path)
-        expected = _snapshot(info)
+        expected = file_snapshot(info)
         state, duration = self._probe(path, info.st_size)
         self._verify_snapshot(identity.relative_path, expected)
         if state is not ValidationState.VALID:
@@ -446,6 +453,36 @@ class RecordingIndex:
             segment.media_start_us, segment.media_end_us, duration, metadata.recording_time, state,
         )
         return self._save_candidate(candidate, expected, reconcile=False)
+
+    def register_publication(self, publication: PublishedRecording) -> RecordingRecord:
+        """Register evidence from this recorder's post-rename notification, without probing."""
+        if not isinstance(publication, PublishedRecording):
+            raise ValueError("expected a recorder publication")
+        identity = SegmentId(publication.camera_id, publication.session_id, publication.segment_seq)
+        self._check_camera(identity.camera_id)
+        if publication.relative_path != identity.relative_path:
+            raise UnsafeRecordingPath("publication path disagrees with segment identity")
+        evidence = publication.evidence
+        if (not isinstance(evidence, StructuralEvidence) or type(evidence.duration_us) is not int
+                or not 0 < evidence.duration_us < 2**63 or not isinstance(evidence.snapshot, tuple)
+                or len(evidence.snapshot) != 5 or any(type(value) is not int for value in evidence.snapshot)
+                or evidence.snapshot[2] <= 0 or type(publication.published_utc_us) is not int):
+            raise ValueError("publication lacks trusted structural evidence")
+        _check_integer_range(publication.published_utc_us, evidence.snapshot[2])
+        self._verify_snapshot(identity.relative_path, evidence.snapshot)
+        try:
+            row = parse_manifest_row(RecordingSession(identity.camera_id, identity.session_id),
+                                     publication.manifest_line)
+        except (AttributeError, ValueError):
+            row = None
+        start, end = _supported_offsets(
+            row if row and row.sequence == identity.segment_seq else None, evidence.duration_us,
+        )
+        candidate = RecordingRecord(
+            identity, FileInfo(identity.relative_path, "h264", evidence.snapshot[2], publication.published_utc_us),
+            start, end, evidence.duration_us, UNKNOWN_TIME, ValidationState.VALID,
+        )
+        return self._save_candidate(candidate, evidence.snapshot, reconcile=False)
 
     def update_recording_timing(self, segment_id: SegmentId, timing: RecordingTime) -> RecordingRecord:
         if not isinstance(segment_id, SegmentId) or not isinstance(timing, RecordingTime):
@@ -462,14 +499,34 @@ class RecordingIndex:
 
     def _save_candidate(self, candidate, expected, *, reconcile):
         with self._connection(write=True) as connection:
-            previous = self._get(connection, candidate.segment_id)
+            row = self._get_row(connection, candidate.segment_id)
+            previous = _from_row(row)
             if expected is None and previous is None:
                 # Report an unsafe or inaccessible directory entry without creating a row for it.
                 return candidate, False
-            conflict = False
-            if candidate.validation_state is ValidationState.VALID:
-                if reconcile and previous is not None and previous.media_start_us is not None:
-                    # A retained CSV is optional evidence. Existing accepted offsets take precedence.
+            baseline = row["file_snapshot"] if row is not None else None
+            observed = _snapshot_key(expected) if expected is not None else None
+            # A ctime-only change can be a metadata operation. Identity, size,
+            # and mtime must still agree to carry forward the original timing.
+            conflict = (baseline is not None and observed is not None
+                        and baseline.rsplit(":", 1)[0] != observed.rsplit(":", 1)[0])
+            unanchored = (baseline is None and observed is not None
+                          and previous is not None and previous.file.codec is not None)
+            key = baseline
+            if conflict or unanchored:
+                if reconcile:
+                    # A retained CSV describes the original recording, even
+                    # when its duration happens to match the replacement.
+                    record = replace(candidate, media_start_us=None, media_end_us=None)
+                elif conflict:
+                    raise RecordingConflict("file snapshot conflicts with the indexed recording")
+                else:
+                    record = candidate
+                key = observed
+            elif candidate.validation_state is ValidationState.VALID:
+                if reconcile and baseline is not None:
+                    # Historical CSV offsets can be attached on first discovery.
+                    # A known path may already have had its association reset.
                     candidate = replace(candidate, media_start_us=None, media_end_us=None)
                 try:
                     record = self._merge(previous, candidate)
@@ -478,12 +535,16 @@ class RecordingIndex:
                         raise
                     record = replace(previous, validation_state=ValidationState.INVALID)
                     conflict = True
+                else:
+                    key = observed
             else:
                 record = replace(previous, validation_state=candidate.validation_state) if previous else candidate
             if record != previous:
                 _upsert(connection, record)
             if expected is not None:
                 self._verify_snapshot(candidate.file.relative_path, expected)
+            connection.execute(f"UPDATE recordings SET file_snapshot = ? WHERE {KEY_WHERE} AND file_snapshot IS NOT ?",
+                               (key, *record.segment_id.key(), key))
             return (record, conflict) if reconcile else record
 
     def _manifest(self, identity, cache):
@@ -498,30 +559,36 @@ class RecordingIndex:
                     contents = stream.read(MANIFEST_LIMIT + 1)
                 if len(contents) > MANIFEST_LIMIT:
                     raise ValueError("manifest exceeds inspection limit")
-                self._verify_snapshot(relative, _snapshot(info))
+                self._verify_snapshot(relative, file_snapshot(info))
+                cache.clear()
                 cache[key] = parse_manifest_prefix(RecordingSession(*key), contents)
             except (OSError, ValueError):
+                cache.clear()
                 cache[key] = ()
         rows = cache[key]
         return rows[identity.segment_seq] if identity.segment_seq < len(rows) else None
 
-    def _candidate(self, identity, manifest_cache):
+    def _candidate(self, identity, manifest_cache, *, skip_unchanged):
         try:
             path, info = self._safe_file(identity.relative_path)
         except (OSError, UnsafeRecordingPath):
             self._check_root()
             return RecordingRecord(identity, FileInfo(identity.relative_path), None, None, None,
                                    UNKNOWN_TIME, ValidationState.UNVERIFIED), None
-        expected = _snapshot(info)
+        expected = file_snapshot(info)
+        if skip_unchanged:
+            with self._connection() as connection:
+                if connection.execute(
+                    f"SELECT 1 FROM recordings WHERE {KEY_WHERE} AND validation_state = 'valid' AND file_snapshot = ?",
+                    (*identity.key(), _snapshot_key(expected)),
+                ).fetchone():
+                    return None, expected
         state, duration = self._probe(path, info.st_size)
         row = self._manifest(identity, manifest_cache) if duration is not None else None
-        if row and (row.media_end_us >= 2**63
-                    or abs(row.media_end_us - row.media_start_us - duration) > MEDIA_TOLERANCE_US):
-            row = None
+        start, end = _supported_offsets(row, duration)
         return RecordingRecord(
             identity, FileInfo(identity.relative_path, "h264" if duration is not None else None, info.st_size),
-            row.media_start_us if row else None, row.media_end_us if row else None,
-            duration, UNKNOWN_TIME, state,
+            start, end, duration, UNKNOWN_TIME, state,
         ), expected
 
     def _mark_missing(self, previous, directory, directory_identity):
@@ -552,48 +619,120 @@ class RecordingIndex:
 
     def reconcile(self) -> ReconciliationReport:
         """Reinspect finalized files only. Each row commits independently for restartability."""
+        steps = self.reconciliation_steps()
+        while True:
+            try:
+                next(steps)
+            except StopIteration as finished:
+                return finished.value
+
+    def reconciliation_steps(self, *, page_size=32, skip_unchanged=False):
+        """Yield after each directory entry or catalog row. Close to abandon the scan."""
+        if type(page_size) is not int or page_size < 1:
+            raise ValueError("reconciliation page size must be positive")
+        with self._reconciliation_lock():
+            return (yield from self._scan(page_size, skip_unchanged))
+
+    @contextmanager
+    def _reconciliation_lock(self):
+        self._check_index_location(initialize=False)
+        path = self.directory / "reconcile.lock"
+        try:
+            self._safe_file(".index/reconcile.lock")
+        except FileNotFoundError:
+            pass
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            _, info = self._safe_file(".index/reconcile.lock")
+            if _file_identity(info) != _file_identity(os.fstat(fd)):
+                raise IndexUnavailable("reconciliation lock replaced")
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise ReconciliationBusy("archive reconciliation already running") from None
+            yield
+        finally:
+            os.close(fd)
+
+    def _scan(self, page_size, skip_unchanged):
         scanned, unavailable = [], []
         counts = {state: 0 for state in ValidationState}
         conflicts = 0
         manifest_cache = {}
         for camera in self.camera_ids:
-            known = self.list_recordings(camera)
             directory = self.root / camera / "finalized"
             try:
                 self._directory(directory.parent)
                 directory_identity = _file_identity(self._directory(directory))
-                names = sorted(path.name for path in directory.iterdir())
+                entries = os.scandir(directory)
             except (OSError, UnsafeRecordingPath):
                 self._check_root()
                 unavailable.append(camera)
+                yield
                 continue
-            seen = set()
-            for name in names:
-                match = FINALIZED_NAME.fullmatch(name)
-                if match is None:
-                    continue
-                try:
-                    identity = SegmentId(camera, match[1], int(match[2]))
-                except ValueError:
-                    continue
-                if identity.relative_path != f"{camera}/finalized/{name}":
-                    continue
-                seen.add(identity)
-                candidate, expected = self._candidate(identity, manifest_cache)
-                try:
+            with entries:
+                for entry in entries:
                     self._check_scan_directory(directory, directory_identity)
-                    record, collision = self._save_candidate(candidate, expected, reconcile=True)
-                except (FileNotFoundError, UnsafeRecordingPath, RecordingChanged):
-                    self._check_root()
-                    continue
-                counts[record.validation_state] += 1
-                conflicts += int(collision)
+                    identity = self._filename_identity(camera, entry.name)
+                    if identity is not None:
+                        try:
+                            candidate, expected = self._candidate(identity, manifest_cache,
+                                                                  skip_unchanged=skip_unchanged)
+                            self._check_scan_directory(directory, directory_identity)
+                            if candidate is None:
+                                self._verify_snapshot(identity.relative_path, expected)
+                                counts[ValidationState.VALID] += 1
+                            else:
+                                record, collision = self._save_candidate(candidate, expected, reconcile=True)
+                                counts[record.validation_state] += 1
+                                conflicts += int(collision)
+                        except (FileNotFoundError, UnsafeRecordingPath, RecordingChanged):
+                            self._check_root()
+                            counts[ValidationState.UNVERIFIED] += 1
+                    yield
             self._check_scan_directory(directory, directory_identity)
             scanned.append(camera)
-            for previous in known:
-                if previous.segment_id not in seen and previous.validation_state is not ValidationState.MISSING:
-                    counts[ValidationState.MISSING] += self._mark_missing(previous, directory, directory_identity)
+            # Missing checks begin only after this camera's enumeration completed.
+            # Keyset pagination keeps archive size out of the live worker's memory budget.
+            cursor = ("", -1)
+            while True:
+                with self._connection() as connection:
+                    page = connection.execute(
+                        "SELECT * FROM recordings WHERE camera_id = ? AND (session_id, segment_seq) > (?, ?) "
+                        "ORDER BY session_id, segment_seq LIMIT ?", (camera, *cursor, page_size),
+                    ).fetchall()
+                if not page:
+                    break
+                for row in page:
+                    previous = _from_row(row)
+                    cursor = previous.segment_id.session_id, previous.segment_id.segment_seq
+                    if previous.validation_state is not ValidationState.MISSING:
+                        try:
+                            self._safe_file(previous.file.relative_path)
+                        except FileNotFoundError:
+                            counts[ValidationState.MISSING] += self._mark_missing(
+                                previous, directory, directory_identity,
+                            )
+                        except UnsafeRecordingPath:
+                            pass
+                    yield
         self._check_root()
         return ReconciliationReport(tuple(scanned), tuple(unavailable), counts[ValidationState.VALID],
                                     counts[ValidationState.INVALID], counts[ValidationState.UNVERIFIED],
                                     counts[ValidationState.MISSING], conflicts)
+
+    @staticmethod
+    def _filename_identity(camera, name):
+        match = FINALIZED_NAME.fullmatch(name)
+        if match is None:
+            return None
+        try:
+            identity = SegmentId(camera, match[1], int(match[2]))
+        except ValueError:
+            return None
+        return identity if identity.relative_path == f"{camera}/finalized/{name}" else None

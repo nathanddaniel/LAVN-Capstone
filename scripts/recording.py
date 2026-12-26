@@ -3,6 +3,7 @@
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 import errno
 import json
 import logging
@@ -13,6 +14,7 @@ import re
 import shutil
 import stat
 import subprocess
+from time import time_ns
 from uuid import uuid4
 
 
@@ -20,6 +22,60 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SEGMENT_SECONDS = 30
 PROBE_TIMEOUT = 2.0
 SEGMENT_NAME = re.compile(r"segment-(\d{6,18})\.mp4")
+PACKET_PROBE_ARGS = (
+    "-select_streams", "v:0", "-show_packets",
+    "-show_entries", "stream=codec_name,duration,nb_frames:packet=flags,pos,size", "-of", "json",
+)
+
+
+def file_snapshot(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def structural_duration(result, size) -> Decimal | None:
+    """Return positive H.264 duration in seconds when the packet table passes."""
+    if result.returncode or result.stderr:
+        return None
+    try:
+        data = json.loads(result.stdout)
+        stream, packets = data["streams"][0], data["packets"]
+        duration = Decimal(str(stream["duration"]))
+        seconds = float(duration)
+        if (stream["codec_name"] != "h264" or not math.isfinite(seconds) or seconds <= 0
+                or not packets or len(packets) != int(stream["nb_frames"]) or "K" not in packets[0]["flags"]):
+            return None
+        for packet in packets:
+            position, length = int(packet["pos"]), int(packet["size"])
+            if position < 0 or length <= 0 or position + length > size or "C" in packet["flags"]:
+                return None
+        return duration
+    except (InvalidOperation, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+def duration_microseconds(duration):
+    microseconds = duration * 1_000_000
+    if 0 < microseconds < 2**63 and microseconds == microseconds.to_integral_value():
+        return int(microseconds)
+    return None
+
+
+@dataclass(frozen=True)
+class StructuralEvidence:
+    # H.264 is the only codec accepted by the structural gate.
+    duration_us: int | None
+    snapshot: tuple[int, int, int, int, int] | None
+
+
+@dataclass(frozen=True)
+class PublishedRecording:
+    camera_id: str
+    session_id: str
+    segment_seq: int
+    relative_path: str
+    manifest_line: str
+    published_utc_us: int
+    evidence: StructuralEvidence
 
 
 @dataclass(frozen=True)
@@ -76,9 +132,10 @@ def is_link(info):
 
 
 class RecordingStore:
-    def __init__(self, config, ffprobe):
+    def __init__(self, config, ffprobe, *, on_publish=None):
         self.config = config
         self.ffprobe = ffprobe
+        self.on_publish = on_publish
         info = config.root.stat()
         self.root_identity = (info.st_dev, info.st_ino)
 
@@ -184,10 +241,13 @@ class RecordingSession:
             if not stopped and not successor.is_file():
                 return False
             source = self.staging / row[0]
-            if source.is_file() and self.is_readable(source):
+            evidence = self._inspect_segment(source) if source.is_file() else None
+            if evidence is not None:
                 target = self.finalized / f"{self.staging.name}-{source.name}"
                 if not target.exists():
                     source.rename(target)
+                    if self.store.on_publish is not None:
+                        self._notify_publication(target, sequence, line, evidence)
             else:
                 logging.warning("%s left an unreadable recording segment in staging",
                                 self.finalized.parent.name)
@@ -196,31 +256,52 @@ class RecordingSession:
         return True
 
     def is_readable(self, source):
+        return self._inspect_segment(source) is not None
+
+    def _inspect_segment(self, source):
+        before = source.stat()
         try:
-            file_size = source.stat().st_size
             result = subprocess.run(
-                [self.store.ffprobe, "-v", "error", "-select_streams", "v:0",
-                 "-show_packets",
-                 "-show_entries", "stream=codec_name,duration,nb_frames:packet=flags,pos,size",
-                 "-of", "json", str(source)],
+                [self.store.ffprobe, "-v", "error", *PACKET_PROBE_ARGS, str(source)],
                 capture_output=True, timeout=PROBE_TIMEOUT,
             )
-            if result.returncode or result.stderr:
-                return False
-            data = json.loads(result.stdout)
-            stream, packets = data["streams"][0], data["packets"]
-            duration = float(stream["duration"])
-            if (stream["codec_name"] != "h264" or not math.isfinite(duration) or duration <= 0
-                    or not packets or len(packets) != int(stream["nb_frames"])
-                    or "K" not in packets[0]["flags"]):
-                return False
-            for packet in packets:
-                position, size = int(packet["pos"]), int(packet["size"])
-                if position < 0 or size <= 0 or position + size > file_size or "C" in packet["flags"]:
-                    return False
-            return True
-        except (subprocess.TimeoutExpired, ValueError, KeyError, IndexError, TypeError):
-            return False
+        except subprocess.TimeoutExpired:
+            return None
+        duration = structural_duration(result, before.st_size)
+        if duration is None:
+            return None
+        snapshot = None
+        if self.store.on_publish is not None:
+            try:
+                after = source.lstat()
+                if (stat.S_ISREG(after.st_mode) and not is_link(after) and after.st_nlink == 1
+                        and file_snapshot(before) == file_snapshot(after)):
+                    snapshot = file_snapshot(after)
+            except OSError:
+                pass
+        return StructuralEvidence(duration_microseconds(duration), snapshot)
+
+    def _notify_publication(self, target, sequence, line, evidence):
+        published = time_ns() // 1_000
+        snapshot = None
+        try:
+            info = target.lstat()
+            # On POSIX the rename can change ctime. Compare the other fields
+            # across the rename and keep the new ctime for the indexer's check.
+            if (evidence.snapshot is not None and stat.S_ISREG(info.st_mode)
+                    and not is_link(info) and info.st_nlink == 1
+                    and file_snapshot(info)[:-1] == evidence.snapshot[:-1]):
+                snapshot = file_snapshot(info)
+        except OSError:
+            pass
+        try:
+            self.store.on_publish(PublishedRecording(
+                self.finalized.parent.name, self.staging.name, sequence,
+                target.relative_to(self.store.config.root).as_posix(), line.decode("ascii", errors="replace"),
+                published, StructuralEvidence(evidence.duration_us, snapshot),
+            ))
+        except Exception:
+            logging.warning("%s could not notify the index after publication", self.finalized.parent.name)
 
     def remove_empty_staging(self):
         """Remove launch artifacts only when the session produced no media."""

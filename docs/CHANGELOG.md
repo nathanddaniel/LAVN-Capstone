@@ -9,6 +9,23 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-26 — Correct live index provenance, status, and retries
+
+- **Files.** Updated `scripts/recording_index.py`, `scripts/live_recording_index.py`, their test modules, and the development documentation. Preserved the recorder, ingestion supervisor, queue capacity, schema version, and shutdown budget.
+- **Provenance.** Reconciliation now compares the saved snapshot before merging file facts. A replacement clears capture UTC, publication UTC, and session offsets, and reports a conflict alongside the observed structural state. Temporary absence keeps the prior snapshot for later comparison. A change-time-only update can retain timing after structural revalidation when the file identity, size, and modification time agree.
+- **Status and retries.** Track queue depth and the registration in progress so reconciliation can be complete while the catalog is still catching up. Keep the normal retry for transient storage or database errors. Space out consecutive file-only unverified results up to five minutes while continuing to service live registrations.
+- **Focused validation.** All 33 index tests passed on Windows in 8.456 s with FFmpeg/FFprobe 9.1. A real same-size, same-duration H.264 replacement kept its original bytes and received fresh structural classification and unknown timing. Deterministic tests held a registration, recovered from three transient failures, exercised capped retries and file recovery, and shut down while waiting to retry.
+- **Full regression.** `py -B -m unittest discover -s tests -v` passed all 99 tests in 132.510 s on Windows with FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. Two-camera loopback fault tests and `git diff --check` passed. The observed recorder-budget overshoot remains open.
+- **Traceability and follow-up.** Continues SYS-1 / SYS-2 local storage and synthetic SYS-3 / VT-1 and NET-3 / VT-2 failure isolation. Snapshot metadata can miss edits preserving file identity, size, and modification time. Physical-camera smoke testing, Pi verification, and formal V&V remain open.
+
+### 2026-12-26 — Index finalized recordings during ingestion
+
+- **Files.** Added `scripts/live_recording_index.py` and `tests/test_live_recording_index.py`. Updated `scripts/recording.py`, `scripts/recording_index.py`, `scripts/ingest_cameras.py`, `tests/test_recording.py`, `tests/test_recording_faults.py`, the README, and the development handoff.
+- **Decision.** Enqueue only after the existing atomic publication. The background indexer reuses structural evidence, retains unknown capture UTC, and prioritizes live notifications between reconciliation units. A bounded queue, scan lock, and bounded shutdown keep metadata work off the camera path. Schema version 2 migrates existing rows and stores a snapshot so startup recovery can skip unchanged MP4s.
+- **Synthetic evidence.** Two local RTSP feeds kept publishing through database corruption, a held historical probe, queue overflow, and a SQLite lock. Recovery indexed missed files, and a reconnect created a separately indexed session. The selected live segments needed no second FFprobe. Eight successful registration calls took 5.551–64.856 ms. Catch-up after a 1.750 s lock took 0.125 s. See the handoff for sample conditions, notification latency, memory and shutdown measurements.
+- **Validation.** `py -B -m unittest discover -s tests -v` passed all 93 tests in 130.787 s on Windows with FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. The nine focused live-index tests passed on Ubuntu WSL in 3.950 s. `git diff --check` passed.
+- **Follow-up.** Supports SYS-1 / SYS-2 local storage and synthetic SYS-3 / VT-1 and NET-3 / VT-2 fault isolation. Time-range retrieval needs a policy for unknown UTC and validated live clock evidence. CLP-1 / VT-5, STO-1 / VT-6, the observed recorder budget overshoot, and Raspberry Pi verification remain open.
+
 ### 2026-12-25 — Add the offline SQLite recording index
 
 - **Files.** Added `scripts/recording_index.py` and `tests/test_recording_index.py`. Updated the development handoff and this changelog.

@@ -56,7 +56,7 @@ class RecordingTests(unittest.TestCase):
         for session in sessions:
             self.assertEqual(session.output_args()[session.output_args().index("-segment_time") + 1], "30")
             self.write_segment(session)
-            with patch.object(session, "is_readable", return_value=True):
+            with patch.object(session, "_inspect_segment", return_value=recording.StructuralEvidence(None, None)):
                 self.assertTrue(session.publish_next(stopped=True))
             targets.append(next(session.finalized.glob(f"{session.staging.name}-*.mp4")))
         self.assertEqual(len(set(targets)), 3)
@@ -70,33 +70,49 @@ class RecordingTests(unittest.TestCase):
 
     def test_publication_waits_for_closed_segment_and_a_complete_manifest_row(self):
         session = self.store.start_session("camera-1")
+        notifications = []
+
+        def observe(event):
+            self.assertTrue((self.root / event.relative_path).is_file())
+            self.assertFalse((session.staging / "segment-000000.mp4").exists())
+            notifications.append(event)
+
+        self.store.on_publish = observe
         self.write_segment(session)
         manifest = session.staging / "completed.csv"
         manifest.write_bytes(b"segment-000000.mp4,0,30")
-        with patch.object(session, "is_readable", return_value=True) as probe:
+        with patch.object(session, "_inspect_segment", return_value=recording.StructuralEvidence(None, None)) as probe:
             self.assertFalse(session.publish_next())
             with manifest.open("ab") as output:
                 output.write(b"\n")
             self.assertFalse(session.publish_next())
             probe.assert_not_called()
+            self.assertFalse(notifications)
             active = session.staging / "segment-000001.mp4"
             active.write_bytes(b"active")
             self.assertTrue(session.publish_next())
             self.assertTrue(active.is_file())
             self.assertFalse(session.publish_next(stopped=True))
+            session.manifest_offset = 0
+            (session.staging / "segment-000000.mp4").write_bytes(b"duplicate")
+            self.assertTrue(session.publish_next())
+        self.assertEqual(len(notifications), 1)
+        self.assertEqual(notifications[0].segment_seq, 0)
         self.assertEqual(len(list(session.finalized.iterdir())), 1)
 
     def test_unreadable_completed_file_and_invalid_manifest_path_stay_private(self):
         session = self.store.start_session("camera-1")
+        self.store.on_publish = Mock()
         self.write_segment(session)
         outside = session.staging.parent / "outside.mp4"
         outside.write_bytes(b"outside")
         with (session.staging / "completed.csv").open("ab") as output:
             output.write(b"../outside.mp4,30,60\n")
-        with patch.object(session, "is_readable", return_value=False) as probe, self.assertLogs(level="WARNING"):
+        with patch.object(session, "_inspect_segment", return_value=None) as probe, self.assertLogs(level="WARNING"):
             self.assertTrue(session.publish_next(stopped=True))
             self.assertTrue(session.publish_next(stopped=True))
         probe.assert_called_once()
+        self.store.on_publish.assert_not_called()
         self.assertEqual(list(session.finalized.iterdir()), [])
         self.assertTrue(outside.is_file())
 

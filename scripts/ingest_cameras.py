@@ -243,7 +243,7 @@ def supervise_camera(ffmpeg, camera, stop, *, store=None):
         retry_delay = min(retry_delay * 2, MAX_RETRY_DELAY)
 
 
-def run_workers(ffmpeg, cameras, *, store=None):
+def run_workers(ffmpeg, cameras, *, store=None, index_worker=None):
     stop = Event()
     shutdown_requested = False
 
@@ -253,9 +253,17 @@ def run_workers(ffmpeg, cameras, *, store=None):
         shutdown_requested = True
 
     previous_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    index_started = False
     try:
         for sig in previous_handlers:
             signal.signal(sig, request_shutdown)
+        if index_worker is not None:
+            try:
+                index_worker.start()
+                index_started = True
+                store.on_publish = index_worker.notify
+            except (OSError, RuntimeError):
+                logging.warning("Recording index worker could not start; reconciliation is needed")
         worker_target = partial(supervise_camera, store=store) if store else supervise_camera
         with ThreadPoolExecutor(max_workers=len(cameras)) as executor:
             workers = {}
@@ -288,6 +296,13 @@ def run_workers(ffmpeg, cameras, *, store=None):
         logging.info("Stopped ingestion")
         return 0
     finally:
+        if index_started:
+            # Camera workers are already joined, including their final publication attempts.
+            store.on_publish = None
+            try:
+                index_worker.shutdown()
+            except (OSError, RuntimeError):
+                logging.warning("Recording index shutdown incomplete; reconciliation is needed")
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
 
@@ -295,6 +310,7 @@ def run_workers(ffmpeg, cameras, *, store=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stream", choices=STREAMS, help="Override LAVN_STREAM for this run")
+    parser.add_argument("--no-recording-index", action="store_true", help="Disable SQLite indexing and recovery for this run")
     args = parser.parse_args()
     try:
         config = load_environment()
@@ -319,7 +335,15 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.info("Starting two RTSP/TCP /%s workers in %s mode", stream,
                  "recording" if store else "null-sink")
-    return run_workers(ffmpeg, cameras, store=store)
+    index_worker = None
+    if store and not args.no_recording_index:
+        try:
+            from live_recording_index import LiveRecordingIndex
+
+            index_worker = LiveRecordingIndex(store, [camera.name for camera in cameras])
+        except (ImportError, OSError, RuntimeError):
+            logging.warning("Recording index unavailable; recording will continue")
+    return run_workers(ffmpeg, cameras, store=store, index_worker=index_worker)
 
 
 if __name__ == "__main__":

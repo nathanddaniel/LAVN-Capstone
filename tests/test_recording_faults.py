@@ -1,6 +1,7 @@
 """Loopback RTSP recording fault drills for SYS-3, NET-3 and STO-1."""
 
 from collections import Counter
+from contextlib import closing
 import ctypes
 import errno
 import hashlib
@@ -12,18 +13,21 @@ import shutil
 import signal
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic, sleep
+from time import monotonic, perf_counter_ns, sleep
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from camera_config import Camera
 import ingest_cameras
+from live_recording_index import LiveRecordingIndex
 import recording
+from recording_index import RecordingIndex
 
 
 LOOPBACK = "127.0.0.1"
@@ -61,7 +65,7 @@ class RelayConnection(socketserver.BaseRequestHandler):
             pass
 
 
-def run_test_service(root, first_port, second_port, budget):
+def run_test_service(root, first_port, second_port, budget, indexing=False):
     """Run the real supervisor with injected loopback cameras and a test control pipe."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     recording.SEGMENT_SECONDS = 2
@@ -72,6 +76,7 @@ def run_test_service(root, first_port, second_port, budget):
     popen = subprocess.Popen
     publish_next = recording.RecordingSession.publish_next
     deny_publication = Event()
+    release_recovery = Event()
     if os.name == "nt":
         # The test service has its own console, separate from the caller.
         ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
@@ -82,6 +87,11 @@ def run_test_service(root, first_port, second_port, budget):
             name = kwargs["cwd"].parents[1].name
             children[name] = child
             logging.info("fixture recorder started %s %d", name, child.pid)
+        elif indexing and "-show_packets" in command:
+            kind = "recovery" if "-enable_drefs" in command else "publication"
+            path = Path(command[-1])
+            name = path.name if kind == "recovery" else f"{path.parent.name}-{path.name}"
+            logging.info("fixture %s probe %s", kind, name)
         return child
 
     def control():
@@ -92,6 +102,8 @@ def run_test_service(root, first_port, second_port, budget):
                 logging.info("fixture killed camera-1")
             elif operation == "deny-publication":
                 deny_publication.set()
+            elif operation == "release-recovery":
+                release_recovery.set()
             elif operation == "SIGINT" and os.name == "nt":
                 if ctypes.windll.kernel32.GenerateConsoleCtrlEvent(0, 0):
                     logging.info("fixture sent Ctrl+C to its private console")
@@ -112,9 +124,35 @@ def run_test_service(root, first_port, second_port, budget):
 
     # The parent sends commands only after both recorders have published.
     Thread(target=control, daemon=True).start()
+    options = {"capacity": 2} if indexing == 2 else {}
+    index_worker = (LiveRecordingIndex(store, [camera.name for camera in cameras], retry_s=0.2, **options)
+                    if indexing else None)
+    original_register = RecordingIndex.register_publication
+    original_probe = RecordingIndex._probe
+    held_probe = False
+
+    def time_registration(index, publication):
+        started = perf_counter_ns()
+        result = original_register(index, publication)
+        logging.info("fixture SQLite registration %.3f", (perf_counter_ns() - started) / 1e6)
+        return result
+
+    def hold_first_recovery_probe(index, path, size):
+        nonlocal held_probe
+        if indexing == 2 and not held_probe:
+            held_probe = True
+            started = monotonic()
+            logging.info("fixture historical probe held")
+            if not release_recovery.wait(20):
+                raise TimeoutError("fixture did not release historical probe")
+            logging.info("fixture historical probe released %.3f", monotonic() - started)
+        return original_probe(index, path, size)
+
     with patch.object(ingest_cameras.subprocess, "Popen", side_effect=track_recorder), \
-            patch.object(recording.RecordingSession, "publish_next", simulate_write_failure):
-        return ingest_cameras.run_workers(FFMPEG, cameras, store=store)
+            patch.object(recording.RecordingSession, "publish_next", simulate_write_failure), \
+            patch.object(RecordingIndex, "register_publication", time_registration), \
+            patch.object(RecordingIndex, "_probe", hold_first_recovery_probe):
+        return ingest_cameras.run_workers(FFMPEG, cameras, store=store, index_worker=index_worker)
 
 
 @unittest.skipUnless(FFMPEG and FFPROBE and MEDIAMTX, "FFmpeg, FFprobe and MediaMTX must be on PATH")
@@ -190,11 +228,11 @@ class RecordingFaultTests(unittest.TestCase):
             f"{name}-publisher.log",
         )
 
-    def start_service(self, name, budget=20_000_000):
+    def start_service(self, name, budget=20_000_000, *, indexing=False):
         self.service_log = f"{name}.log"
         self.service = self.spawn(
             [sys.executable, "-B", str(Path(__file__).resolve()), "record", str(self.archive),
-             str(self.relay.server_address[1]), str(self.rtsp_port), str(budget)],
+             str(self.relay.server_address[1]), str(self.rtsp_port), str(budget), str(int(indexing))],
             self.service_log, control=True,
         )
 
@@ -241,6 +279,7 @@ class RecordingFaultTests(unittest.TestCase):
         self.start_service("first")
         names = ("camera-1", "camera-2")
         self.wait_for(lambda: all(self.files(name) for name in names), "both cameras to publish")
+        self.assertFalse((self.archive / ".index").exists())
         saved = {path: hashlib.sha256(path.read_bytes()).digest() for name in names for path in self.files(name)}
         outcomes = []
 
@@ -308,6 +347,105 @@ class RecordingFaultTests(unittest.TestCase):
         print(f"Loopback fault timing (s): {[(label, round(elapsed, 3)) for label, elapsed in outcomes]}; "
               f"{len(previous)} pre-restart and {len(new_files)} post-restart clips decoded")
 
+    def test_live_index_survives_corruption_lock_and_camera_reconnect(self):
+        names = ("camera-1", "camera-2")
+        database = self.archive / ".index" / "recordings.sqlite3"
+        database.parent.mkdir()
+        database.write_bytes(b"synthetic corrupt SQLite file")
+        self.start_service("corrupt-index", indexing=True)
+        self.wait_for(lambda: "Recording index degraded (open:" in self.log(self.service_log),
+                      "visible corrupt database failure")
+        self.wait_for(lambda: all(self.files(name) for name in names), "both cameras publish with a corrupt index")
+        self.assertEqual(self.launches(), dict.fromkeys(names, 1))
+        started = monotonic()
+        self.stop_service(signal.SIGTERM)
+        corrupt_shutdown = monotonic() - started
+        self.assertIn("Recording index incomplete at shutdown", self.log(self.service_log))
+        recovered_paths = {path.relative_to(self.archive).as_posix() for name in names for path in self.files(name)}
+        self.assertEqual(database.read_bytes(), b"synthetic corrupt SQLite file")
+        database.unlink()
+
+        def catalog():
+            try:
+                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+                    return {row[0]: row[1:] for row in db.execute(
+                        "SELECT relative_path, session_id, published_utc_us, capture_start_utc_us, "
+                        "timestamp_confidence, validation_state FROM recordings"
+                    )}
+            except sqlite3.OperationalError:
+                return {}
+
+        self.start_service("live-index", indexing=2)
+        self.wait_for(lambda: "fixture historical probe held" in self.log(self.service_log),
+                      "historical probe to be held")
+        self.wait_for(lambda: all(sum(path.relative_to(self.archive).as_posix() not in recovered_paths
+                                      for path in self.files(name)) >= 2 for name in names),
+                      "both cameras to publish twice during slow reconciliation")
+        self.assertNotIn("fixture historical probe released", self.log(self.service_log))
+        self.assertEqual(self.launches(), dict.fromkeys(names, 1))
+        self.send("release-recovery")
+        self.wait_for(lambda: "queue full; dropped notifications will be reconciled" in self.log(self.service_log),
+                      "visible live queue overflow")
+        self.wait_for(lambda: recovered_paths <= catalog().keys(), "restart recovers missed recordings")
+        self.wait_for(lambda: "Recording index reconciliation finished" in self.log(self.service_log),
+                      "overflow recovery to finish before testing a live registration lock")
+        self.wait_for(lambda: any(row[1] is not None for row in catalog().values()), "live SQLite registration")
+        self.assertTrue(all(row[2:] == (None, "unknown", "valid") for row in catalog().values()))
+        for name in names:
+            self.wait_for(lambda: any(path.startswith(name + "/") and row[1] is not None
+                                      for path, row in catalog().items()), f"{name} live registration")
+            live_path = next(path for path, row in catalog().items()
+                             if path.startswith(name + "/") and row[1] is not None)
+            basename = Path(live_path).name
+            history = self.log(self.service_log)
+            self.assertIn(f"fixture publication probe {basename}", history)
+            self.assertNotIn(f"fixture recovery probe {Path(live_path).name}", history)
+
+        with closing(sqlite3.connect(database)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            before = {path.relative_to(self.archive).as_posix() for name in names for path in self.files(name)}
+            held_at = monotonic()
+            self.wait_for(lambda: "degraded (registration:" in self.log(self.service_log), "visible SQLite lock error")
+            self.wait_for(lambda: all(any(path.relative_to(self.archive).as_posix() not in before
+                                          for path in self.files(name)) for name in names),
+                          "both cameras publish under SQLite lock")
+            self.assertEqual(self.launches(), dict.fromkeys(names, 1))
+            missed = {path.relative_to(self.archive).as_posix() for name in names for path in self.files(name)} - before
+            self.assertTrue(missed - catalog().keys())
+        unlocked = monotonic()
+        self.wait_for(lambda: missed <= catalog().keys(), "catch-up after unlocking")
+        catch_up = monotonic() - unlocked
+        sessions = {row[0] for path, row in catalog().items() if path.startswith("camera-1/")}
+        self.reap(self.publishers["camera-1"])
+        self.wait_for(lambda: "camera-1 unavailable:" in self.log(self.service_log), "camera-1 retry")
+        self.start_publisher("camera-1")
+        self.wait_for(lambda: any(row[0] not in sessions and row[1] is not None for path, row in catalog().items()
+                                  if path.startswith("camera-1/")), "indexed reconnect session")
+        self.assertEqual(self.launches()["camera-2"], 1)
+
+        self.reap(self.publishers["camera-1"])
+        self.wait_for(lambda: self.log(self.service_log).count("camera-1 unavailable:") >= 2,
+                      "camera-1 retry at shutdown")
+        before_shutdown = {path.relative_to(self.archive).as_posix() for name in names for path in self.files(name)}
+        with closing(sqlite3.connect(database)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            started = monotonic()
+            self.stop_service(signal.SIGTERM)
+            locked_shutdown = monotonic() - started
+            self.assertLess(locked_shutdown, 8)
+        self.assertTrue(all((self.archive / path).is_file() for path in before_shutdown))
+        service_log = self.log(self.service_log).splitlines()
+        durations = [float(line.rsplit(" ", 1)[-1]) for line in service_log
+                     if line.startswith("fixture SQLite registration ")]
+        held = next(float(line.rsplit(" ", 1)[-1]) for line in service_log
+                    if line.startswith("fixture historical probe released "))
+        self.assertGreaterEqual(len(durations), 3)
+        print(f"Indexed RTSP: corrupt-index shutdown {corrupt_shutdown:.3f} s; "
+              f"lock held {unlocked - held_at:.3f} s with {len(missed)} new MP4s, catch-up {catch_up:.3f} s; "
+              f"locked shutdown during camera retry {locked_shutdown:.3f} s; "
+              f"two recordings per camera during a {held:.3f} s held probe with queue capacity 2; "
+              f"{len(durations)} successful registration calls {min(durations):.3f}–{max(durations):.3f} ms")
+
     def test_budget_overshoot_and_latched_pause(self):
         samples = []
         for attempt, limit in enumerate((30_000, 80_000), start=1):
@@ -334,6 +472,6 @@ class RecordingFaultTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 6 and sys.argv[1] == "record":
+    if len(sys.argv) == 7 and sys.argv[1] == "record":
         raise SystemExit(run_test_service(Path(sys.argv[2]), *map(int, sys.argv[3:])))
     unittest.main()

@@ -152,16 +152,39 @@ class RecordingIndexTests(ArchiveFixture):
         with self.assertRaises(RecordingConflict):
             self.register(identity)
         report = self.index.reconcile()
-        self.assertEqual((report.conflicts, report.invalid), (1, 1))
-        self.assertEqual(self.get(identity).timing, CONFIRMED)
-        self.assertEqual(self.get(identity).file, record.file)
+        self.assertEqual((report.conflicts, report.valid), (1, 1))
+        self.assertEqual(self.get(identity).timing, UNKNOWN_TIME)
+        self.assertEqual(self.get(identity).file.size_bytes, path.stat().st_size)
+        self.assertIsNone(self.get(identity).media_start_us)
+
+    def test_in_place_edit_with_same_size_resets_timing_even_if_first_probe_fails(self):
+        identity = self.identity()
+        path = self.make_file(identity)
+        self.register(identity, PROVISIONAL, published_utc_us=10)
+        before = path.stat()
+        path.write_bytes(b"x" * before.st_size)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+        self.probe.return_value = (ValidationState.UNVERIFIED, None)
+        report = self.index.reconcile()
+        self.assertEqual((report.conflicts, report.unverified), (1, 1))
+        self.assertEqual(self.get(identity).timing, UNKNOWN_TIME)
+        self.assertIsNone(self.get(identity).file.published_utc_us)
+        manifest = self.root / identity.camera_id / ".staging" / identity.session_id / "completed.csv"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_bytes(b"segment-000000.mp4,0,2\n")
+        self.probe.return_value = (ValidationState.VALID, DURATION)
+        report = self.index.reconcile()
+        self.assertEqual((report.conflicts, report.valid), (0, 1))
+        self.assertIsNone(self.get(identity).media_start_us)
+        self.assertEqual(path.read_bytes(), b"x" * before.st_size)
 
     def test_reconcile_orphans_missing_staging_and_manifest_evidence(self):
         first, missing, staged = self.identity(), self.identity(seq=1), self.identity(seq=2)
         path = self.make_file(first)
         self.make_file(missing)
         self.register(missing, PROVISIONAL)
-        (self.root / missing.relative_path).unlink()
+        temporarily_moved = self.workspace / "temporarily-moved.mp4"
+        (self.root / missing.relative_path).rename(temporarily_moved)
         session = self.root / CAMERAS[0] / ".staging" / SESSION
         session.mkdir(parents=True)
         manifest = session / "completed.csv"
@@ -184,7 +207,7 @@ class RecordingIndexTests(ArchiveFixture):
         manifest.write_bytes(b"segment-000000.mp4,8,10\n")
         self.index.reconcile()
         self.assertEqual(self.get(first), recovered)
-        self.make_file(missing)
+        temporarily_moved.rename(self.root / missing.relative_path)
         self.assertEqual(self.index.reconcile().valid, 2)
         self.assertEqual(self.get(missing).timing, PROVISIONAL)
 
@@ -434,3 +457,49 @@ class RecordingIndexProbeTests(ArchiveFixture):
         self.assertEqual(self.get(valid).timing, UNKNOWN_TIME)
         self.assertEqual(self.get(damaged).validation_state, ValidationState.INVALID)
         self.assertEqual(broken.read_bytes(), contents[:-16])
+
+    @unittest.skipUnless(FFMPEG and FFPROBE, "FFmpeg and FFprobe are required for generated MP4s")
+    def test_real_same_size_and_duration_replacement_resets_provenance(self):
+        identity = self.identity()
+        path = self.root / identity.relative_path
+        replacement = self.workspace / "replacement.mp4"
+        for color, output in (("red", path), ("blue", replacement)):
+            subprocess.run(
+                [FFMPEG, "-v", "error", "-f", "lavfi", "-i", f"color={color}:s=64x64:r=5:d=2",
+                 "-c:v", "libx264", "-movflags", "+faststart", str(output)],
+                check=True, capture_output=True, timeout=15,
+            )
+        size = max(path.stat().st_size, replacement.stat().st_size) + 8
+        for output in (path, replacement):
+            padding = size - output.stat().st_size
+            with output.open("ab") as stream:
+                stream.write(padding.to_bytes(4, "big") + b"free" + bytes(padding - 8))
+        self.assertEqual(path.stat().st_size, replacement.stat().st_size)
+        replacement_bytes = replacement.read_bytes()
+        self.assertNotEqual(path.read_bytes(), replacement_bytes)
+        manifest = self.root / identity.camera_id / ".staging" / identity.session_id / "completed.csv"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_bytes(b"segment-000000.mp4,0,2\n")
+
+        original = self.register(identity, PROVISIONAL, published_utc_us=10)
+        before = path.stat()
+        os.utime(path, ns=(before.st_atime_ns - 2_000_000_000, before.st_mtime_ns))
+        self.assertEqual(self.index.reconcile().conflicts, 0)
+        self.assertEqual(self.get(identity), original)
+        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+        replacement.replace(path)
+        self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+
+        report = self.index.reconcile()
+        self.assertEqual((report.conflicts, report.valid, report.invalid), (1, 1, 0))
+        recovered = self.get(identity)
+        self.assertEqual(recovered.validation_state, ValidationState.VALID)
+        self.assertEqual(recovered.timing, UNKNOWN_TIME)
+        self.assertEqual(recovered.media_duration_us, original.media_duration_us)
+        self.assertEqual(recovered.file.size_bytes, original.file.size_bytes)
+        self.assertIsNone(recovered.file.published_utc_us)
+        self.assertIsNone(recovered.media_start_us)
+        self.assertIsNone(recovered.media_end_us)
+        self.assertEqual(self.index.reconcile().conflicts, 0)
+        self.assertEqual(self.get(identity), recovered)
+        self.assertEqual(path.read_bytes(), replacement_bytes)

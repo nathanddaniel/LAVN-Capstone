@@ -29,6 +29,8 @@ Create a dedicated directory on a local volume outside Git and cloud-synced fold
 
 Run `python scripts/ingest_cameras.py --stream stream1` with FFmpeg and FFprobe on PATH. Play only files under each camera's `finalized/` directory. The video is copied into H.264 MP4 segments targeting 30 seconds, with cuts at camera keyframes. Each camera pauses until service restart if it reaches its allocation or the volume hits the free-space floor. Keep headroom for writes between checks and shutdown. Phase 1A keeps staged media and finalized recordings for manual review.
 
+Recording mode enables the local SQLite inventory and background recovery by default. Use `--no-recording-index` to run recording without either activity. The catalog and its journal use a separate allowance under `.index/` on the recording volume. If the index reports a degraded or incomplete inventory, recording continues and background reconciliation retries missed entries. Capture UTC remains unknown for newly indexed recordings. A `valid` row records successful structural MP4 checks. For full decoding, use the separate verification command below.
+
 ### Run the unit tests
 
 From the repository root with the virtual environment active:
