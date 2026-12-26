@@ -9,6 +9,15 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-25 — Add the offline SQLite recording index
+
+- **Files.** Added `scripts/recording_index.py` and `tests/test_recording_index.py`. Updated the development handoff and this changelog.
+- **Decision.** Use a versioned SQLite catalog for both cameras on the private recording volume. A camera/session/sequence key and a unique root-relative path preserve inventory identity. Nullable UTC intervals let registration succeed before timing evidence arrives. Use short rollback-journal transactions and a separate configurable metadata allowance.
+- **Reconciliation.** Inspect finalized MP4s and rebuild missing rows from filenames, structural FFprobe validation, and usable retained manifests. Keep accepted timing evidence, report conflicts and unavailable volumes, and leave video files intact.
+- **Focused validation.** All 18 index tests passed on Windows in 1.848 s with FFmpeg/FFprobe 9.1, including generated MP4 and truncation checks. Ubuntu WSL passed 17 of 18 in 0.990 s, with the generated MP4 test skipped because FFmpeg and FFprobe were unavailable. Crash rollback, orphan recovery, concurrent two-camera registration, missing-volume handling, and lock and storage errors were exercised with temporary archives.
+- **Regression validation.** On Windows, `py -B -m unittest discover -s tests -v` passed all 83 tests in 100.354 s with FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. `git diff --check` passed. Both production recording scripts match HEAD.
+- **Traceability and follow-up.** Supports SYS-1 / SYS-2 local storage and provides foundations for CLP-1 / VT-5 and STO-1 / VT-6. Increment 2B will connect registration after publication and verify that index failures cannot block either recorder. Time-range retrieval, retention, the recorder budget overshoot, Raspberry Pi verification, and formal V&V remain open.
+
 ### 2026-12-25 — Model timestamps for finalized recordings during active sessions
 
 - **Files.** Updated `scripts/recording_metadata.py`, `tests/test_recording_metadata.py`, the handoff, and this changelog.
