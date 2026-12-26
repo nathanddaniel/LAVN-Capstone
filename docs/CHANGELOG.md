@@ -9,6 +9,22 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-25 — Model timestamps for finalized recordings during active sessions
+
+- **Files.** Updated `scripts/recording_metadata.py`, `tests/test_recording_metadata.py`, the handoff, and this changelog.
+- **Decision.** Validate complete manifest prefixes separately from publication. Evaluate caller-confirmed finalized segments with local progress observations and an independently matched presentation timestamp. Keep unsupported UTC unknown, mark supported active estimates provisional, and reconcile against a connected terminal record. Preserve the existing closed-session estimator and recorder.
+- **Synthetic evidence.** The existing publication gate exposed a completed MP4 before FFmpeg exited. Normal completion confirmed the provisional interval. A forced FFmpeg exit left published MP4s intact and the unfinished tail staged without a terminal record. Deterministic tests covered reconnects, local clock faults, late evidence, and timing disagreement.
+- **Validation.** `py -B -m unittest discover -s tests -v` passed all 65 tests in 105.994 s on Windows with FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0.
+- **Follow-up.** This increment supports segment inventory for future SQLite integration. Live RTSP packet association, capture UTC uncertainty, Raspberry Pi OS behavior, and CLP-1 / VT-5 and STO-1 / VT-6 verification remain open.
+
+### 2026-12-25 — Model recording timestamps and test FFmpeg clock alignment
+
+- **Files.** Added `scripts/recording_metadata.py` and `tests/test_recording_metadata.py`. Updated this changelog and the handoff.
+- **Decision.** Validate completed CSV rows and whole progress blocks in a standalone model. Return a server-side UTC estimate only when a closed session's media clock and paced host observations agree. Keep a separate opt-in legacy estimate and an explicit unknown result. The production recording pipeline remains unchanged.
+- **Synthetic evidence.** On Windows with FFmpeg/FFprobe 9.1, paced no-B-frame fixtures aligned with the CSV, including a short final segment after graceful quit. A 66 s offline fixture had matching media endpoints without a usable server clock anchor. A paced B-frame fixture ended at 6.100 s in progress and 6.500 s in the CSV, so the mapper rejected the clock relationship.
+- **Validation.** `py -B -m unittest discover -s tests -v` passed all 54 tests in 94.878 s with FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. The suite used temporary generated media and loopback fixtures.
+- **Traceability and follow-up.** This is groundwork for CLP-1 / VT-5 and STO-1 / VT-6. Approve live timing evidence and unknown-time handling before index integration. Camera capture UTC, live RTSP timing calibration, Pi portability results, SQLite, retrieval, and retention remain open.
+
 ### 2026-12-25 — Validate bilateral physical-camera disconnection and automatic recovery
 
 - **Activity.** Verification and documentation. Updated the handoff, README, and changelog. No application code changed.

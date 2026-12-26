@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status:** Phase 1B hardens two-camera local MP4 recording. The first physical-camera trial on the Windows development laptop produced 32 finalized MP4s that passed offline decoding. In two subsequent power-cycle trials, each interrupted camera recovered automatically while its peer kept reporting video progress. Raspberry Pi 5 deployment, sustained performance, and formal verification remain open.
+**Status:** Phase 1B recording remains operational. The Windows laptop produced 32 finalized MP4s that passed offline decoding, and each camera recovered automatically in its power-cycle trial. The standalone P2 Phase 2A model can now represent segments published during an active FFmpeg session and reevaluate provisional UTC estimates. Raspberry Pi 5 deployment, sustained performance, and formal verification remain open.
 
 **Evidence:** Current behavior is based on the tracked source and tests. The live trial evidence comes from the reported run and ingestion logs. Offline findings come from the subsequent read-only FFprobe and FFmpeg inspection. Earlier VLC, probe, and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -22,9 +22,11 @@ Current path: **cameras → RTSP/TCP → two independent FFmpeg workers → opti
 | [scripts/probe_cameras.py](../scripts/probe_cameras.py) | Replaces the earlier interactive/hard-coded probe. Runs one FFprobe subprocess per camera in parallel over TCP, requests a media interval (15 s by default), selects the first video track, and returns JSON with codec, dimensions, rates, frame count, and monotonic whole-probe time. It calculates an optional timestamp rate only when a complete, ordered, nonzero-span timestamp sequence is available. Timeout is the requested interval plus 30 s; either feed failing produces a nonzero script exit. |
 | [scripts/ingest_cameras.py](../scripts/ingest_cameras.py) | Runs one FFmpeg child per camera and copies the first video track to MP4 segments when enabled or to a null sink by default. Maintains frame-progress monitoring, camera-local retry and backoff, and bounded shutdown. |
 | [scripts/recording.py](../scripts/recording.py) | Validates recording settings, allocates separate camera sessions, checks the camera budget and shared free space, and publishes readable, closed H.264 MP4 segments. |
+| [scripts/recording_metadata.py](../scripts/recording_metadata.py) | Standalone model for segment identity and duration, manifest prefixes, server clock observations, and provisional or reconciled timestamp estimates. Production integration remains pending. |
 | [tests/test_ingest_cameras.py](../tests/test_ingest_cameras.py) | Standard-library unit tests for SYS-3 / NET-3 worker behavior, using mocks and synthetic inputs without physical cameras or credentials. |
 | [tests/test_recording.py](../tests/test_recording.py) | Configuration, publication, capacity, and worker tests plus optional FFmpeg tests for playable segments, graceful finalization, and truncated-file rejection. |
 | [tests/test_recording_faults.py](../tests/test_recording_faults.py) | Opt-in MediaMTX loopback tests for two recording workers, fault recovery, shutdown, restart, and storage-budget overshoot. |
+| [tests/test_recording_metadata.py](../tests/test_recording_metadata.py) | Deterministic timestamp and parser tests plus optional generated H.264 experiments with FFmpeg and FFprobe. |
 | [README.md](../README.md), [.env.example](../.env.example), [.gitignore](../.gitignore), [requirements.txt](../requirements.txt) | Run instructions, tests and traceability; variable-name template with no camera credentials; exclusions for the private environment file, virtual environment, caches and recordings; dependency pin range `python-dotenv>=1.0,<2`. |
 
 **Camera-local recovery.** FFmpeg reports progress about every 0.5 s and Python polls every 0.25 s. The watchdog allows 10 s for initial progress and 4 s without progress after startup. A child launch failure, child exit, progress reader startup or pipe failure, or watchdog timeout retries only the affected camera. Retry delays are 1, 2, 4, then 5 s, with a reset to 1 s after an attempt with at least 10 s of advancing video. Healthy workers report advancing frame counts every 30 s.
@@ -38,6 +40,39 @@ Current path: **cameras → RTSP/TCP → two independent FFmpeg workers → opti
 **Deferred capabilities.** Seven-day retention and pruning, recording retrieval APIs, audio, inference, events, the dashboard, and a Pi service unit remain unimplemented.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P2 Phase 2A Increment 1B active-session metadata on Windows
+
+`py -B -m unittest discover -s tests -v` passed all **65 tests in 105.994 s**, including 11 Increment 1B tests, with FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. Evidence is in [the metadata tests](../tests/test_recording_metadata.py) and the Windows suite output.
+
+`parse_manifest_prefix()` accepts complete CSV rows in a growing manifest and skips an unfinished tail row. It validates the completed sequence and timeline. `parse_manifest_row()` remains available for a single row. A CSV row describes media offsets. The caller supplies a `PublishedSegment` with the row and the probed duration only after the existing recorder publication gate succeeds.
+
+`estimate_finalized_segment()` always preserves the published segment's identity, offsets, and duration. With sufficient evidence, its confidence is `server_estimated` with `provisional_progress` provenance. It requires a paced observation window covering the interval, agreement between manifest span and probed duration, and a `PresentationMatch` that independently pairs a progress report with the presentation endpoint of the corresponding packet. Missing, late, reordered, or discontinuous evidence inside the local window can leave UTC unknown. Passage of time or the segment number cannot substitute for a packet match. Unbounded capture-time uncertainty is represented by a null uncertainty value.
+
+The same segment can be reevaluated when observations arrive. `TerminalEvidence` can confirm the estimate as `reconciled_progress` when the observations connect to the actual last finalized segment and agree with terminal progress. A conflicting endpoint on that connected timeline can change the result to `unknown`. A missing terminal report, sampling gap, or later clock break leaves an already supported local estimate provisional. These outcomes do not remove published files or invalidate independently supported segments. The original closed-session `estimate_session()` path remains available.
+
+**Synthetic evidence.** With FFmpeg/FFprobe 9.1 on Windows, a paced 96×64 H.264 fixture at 10 fps used the existing publication gate with a 2 s segmentation target and 1.5 s keyframes. At 4.600 s of FFmpeg media progress in the focused run, segment 1 covering **3.000–4.500 s** was already published while FFmpeg was still running. The fixture matched a progress report to an independently probed endpoint at **3.100 s**, using the one-output-frame-per-packet relationship of this no-B-frame input. At normal completion, terminal progress and the manifest agreed at **6.300 s**, confirming the prior estimate. In a separate forced FFmpeg exit, both published MP4s survived without `progress=end`, the next file stayed staged, and the supported interval stayed provisional.
+
+Deterministic tests also cover disconnect and reconnect evidence, late progress, local clock jumps and resets, B-frame-style clock mismatch, an isolated duration mismatch, and independent windows in a long session. The earlier real B-frame fixture still rejects the progress-to-CSV mapping. The fixture's packet correspondence and tolerances do not establish a general live RTSP method or exact camera capture UTC.
+
+**Increment 2 readiness.** The model can support indexing segment inventory by camera, session, and sequence, with nullable UTC fields and updatable confidence and provenance. Live estimation still needs a trustworthy packet association and validated timing policy on the deployed FFmpeg build, particularly for reordered video. A future index should register safely published files even when timing is unknown. SQLite, retrieval, retention, and production wiring remain deferred. These tests support future CLP-1 / VT-5 and STO-1 / VT-6 work without establishing formal compliance.
+
+### P2 Phase 2A Increment 1 synthetic timing experiments on Windows
+
+`py -B -m unittest discover -s tests -v` passed all **54 tests in 94.878 s**, including **17 new metadata tests** and the existing MediaMTX 1.23.0 loopback tests. Evidence is in [the fixture and assertions](../tests/test_recording_metadata.py) and the Windows suite output.
+
+The experiments used FFmpeg and FFprobe 9.1 with generated 96×64 H.264 at 10 fps. Each copied video through the segment muxer into MP4 with `-reset_timestamps 1`, `-segment_list_type csv`, and `-progress pipe:1` at 0.5 s intervals. The 66 s offline case used the production 30 s target and a 1.6 s keyframe interval. The shorter paced cases used `-re`, a 2 s target, and a 1.5 s keyframe interval. The harness took UTC and monotonic observations when each complete progress block arrived. FFprobe separately inspected MP4 durations and local packet PTS/DTS.
+
+| Fixture | Observed timing | Model result |
+| --- | --- | --- |
+| Fast offline, no B-frames | 66.000 s of media in 0.063 s elapsed in the focused run. The sole progress block ended at 66.000 s, matching the CSV end. Segment durations were 30.400, 30.400, and 5.200 s. The first packet in each MP4 had local PTS/DTS zero, even when its CSV start was nonzero. | `unknown`. Media-time agreement alone supplied no paced clock anchor. |
+| Paced, no B-frames | Terminal progress and CSV end agreed at 6.300 s. FFprobe durations were 3.000, 1.500, 1.500, and 0.300 s. Between the first and last progress observations, media advanced 5.300 s, host UTC advanced 5.196 s, and the monotonic clock advanced 5.203 s in the focused run. | `server_estimated` under the fixture tolerances. The first usable progress observation provided a server-output clock anchor. |
+| New paced session, graceful `q` | Fresh CSV and packet timelines started at zero. The focused run ended with a 1.100 s tail and agreeing terminal progress/CSV end at 4.100 s. Short-tail duration varies with when FFmpeg handles the quit request. | `server_estimated` with its own observations. Old-session progress was rejected. |
+| Paced, two B-frames | Terminal progress was 6.100 s and CSV end was 6.500 s, a 400 ms mismatch. The first CSV interval was 3.200 s and FFprobe reported 3.000 s of media. Later MP4s began at PTS zero with negative DTS. | `unknown`. The experiment rejects a universal progress-to-CSV mapping under these muxer options. |
+
+The model checks a closed session's sequence, CSV spans against actual probed durations, terminal media clock agreement, and progress versus both monotonic elapsed time and UTC. The test policy requires at least three progress blocks spanning at least 1 s, with tolerances of 10 ms for media agreement, 50 ms for UTC-versus-monotonic drift, and 250 ms for media-versus-monotonic pacing. These are fixture settings. Missing evidence, unexpected resets, clock jumps, and non-real-time processing leave the UTC interval unknown. A caller can explicitly request a lower-confidence `legacy_estimated` interval from the session creation stamp and a validated manifest row. Steady buffering can pass the pacing checks, so capture-time uncertainty stays unknown. Host timestamps are observations of FFmpeg output, and UTC file publication remains a separate event for a future recorder integration.
+
+These timing-model checks established the closed-session baseline for future CLP-1 / VT-5 and STO-1 / VT-6 work. Increment 1B adds the separate active-session path described above. Calibration on live RTSP and Raspberry Pi OS remains outstanding.
 
 ### December 25, 2026 physical-camera recovery tests on Windows
 
@@ -182,10 +217,12 @@ LAVN/
     probe_cameras.py
     ingest_cameras.py
     recording.py
+    recording_metadata.py
   tests/
     test_ingest_cameras.py
     test_recording.py
     test_recording_faults.py
+    test_recording_metadata.py
 ```
 
 The local `.env`, `.venv/`, and Python caches are ignored; `recordings/` is also excluded by policy. Provide the existing private camera settings separately on the Pi, not through Git. Install FFmpeg and FFprobe on PATH (on Raspberry Pi OS: `sudo apt install ffmpeg`). With the target virtual environment activated:
@@ -216,11 +253,11 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | Review the recording metadata and index architecture. | Define how finalized segments are identified by camera, session, and time. Specify how the index represents gaps, estimated timing, and incomplete files across reconnections. |
+| 1 | Approve Increment 2 inventory registration and the treatment of provisional and unknown UTC. | Verify that a persistent index can update timing for the same segment identity. Set a measured timing tolerance and validate live RTSP packet association, including reordered video and reconnects. |
 | 2 | Implement local recording retrieval. | Retrieve finalized files by camera and time range. Verify ordering, seeking, and gap behavior across session boundaries. |
 | 3 | Deploy on the Raspberry Pi 5 and verify physical recovery. | Check camera profiles, ONVIF discovery, 1080p feasibility, and POSIX SIGTERM cleanup. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 4 | Implement retention and storage-capacity management. | Measure camera bitrate and usable Pi storage. Bound or mitigate recording-budget overshoot before verifying STO-1 / VT-6, and check that retention preserves intended recordings. |
 | 5 | Prototype the detector input separately from recording, then define the common model adapter. | Verify that the 5 fps default reaches 4–6 fps at the detection input under concurrent load. Check frame age and recording performance with a slow model. Compare primary sampling with the secondary source and test two compatible models. |
 | 6 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone:** Review the recording metadata and index architecture before implementing retrieval. Pi 5 recovery and sustained operation remain deployment verification priorities. NET-2 stays open until a detection sampler can be tested.
+**Next milestone:** Approve the timestamp confidence policy and clock evidence required for Increment 2 before registering finalized files in an index. Pi 5 recovery and sustained operation remain deployment verification priorities. NET-2 stays open until a detection sampler can be tested.
