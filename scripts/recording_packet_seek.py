@@ -1,15 +1,14 @@
 """Resolve a seek plan using bounded packet evidence from an authorized MP4."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 import json
 import re
-import subprocess
-from threading import Event, Thread
 from time import monotonic
 
+from _recording_media_process import MediaProcessFailed, MediaProcessLimit, MediaProcessTimeout, run_media_process
 from recording_index import SegmentId
-from recording_media import OpenedRecording, SeekPlan, SeekPlanningError, SeekRequest, plan_seek
+from recording_media import MediaDescriptor, OpenedRecording, SeekPlan, SeekPlanningError, SeekRequest, plan_seek
 
 
 _MAX_PACKETS = 8_192
@@ -74,6 +73,7 @@ class PacketSeekResolution:
     keyframe_pts: int
     keyframe_dts: int
     difference_us: Fraction
+    _descriptor: MediaDescriptor | None = field(default=None, init=False, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -96,45 +96,14 @@ def _check_time(deadline):
 
 def _probe_output(command, stream, deadline):
     """Read no more than the output ceiling, then reap the process and reader."""
-    _check_time(deadline)
-    data = bytearray()
-    finished = Event()
-    failure = None
-    with subprocess.Popen(command, stdin=stream, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
-        def drain():
-            nonlocal failure
-            try:
-                while chunk := process.stdout.read(32 * 1024):
-                    if len(data) + len(chunk) > _MAX_OUTPUT:
-                        failure = PacketInspectionLimit
-                        return
-                    data.extend(chunk)
-            except OSError:
-                failure = PacketProbeUnavailable
-            finally:
-                finished.set()
-
-        reader = Thread(target=drain, name="recording-packet-probe")
-        try:
-            try:
-                reader.start()
-            except RuntimeError:
-                raise PacketProbeUnavailable(PacketProbeUnavailable.__doc__) from None
-            if not finished.wait(max(0, deadline - monotonic())):
-                _fail(PacketInspectionTimeout)
-            if failure is not None:
-                _fail(failure)
-            if process.wait(timeout=max(0, deadline - monotonic())) != 0:
-                _fail(PacketProbeUnavailable)
-        except subprocess.TimeoutExpired:
-            raise PacketInspectionTimeout(PacketInspectionTimeout.__doc__) from None
-        finally:
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-            if reader.ident is not None:
-                reader.join()
-    return data
+    try:
+        return run_media_process(command, stream, deadline, limit=_MAX_OUTPUT)
+    except MediaProcessTimeout:
+        raise PacketInspectionTimeout(PacketInspectionTimeout.__doc__) from None
+    except MediaProcessLimit:
+        raise PacketInspectionLimit(PacketInspectionLimit.__doc__) from None
+    except MediaProcessFailed:
+        raise PacketProbeUnavailable(PacketProbeUnavailable.__doc__) from None
 
 
 def _boxes(stream, start, stop, deadline):
@@ -335,6 +304,10 @@ def resolve_packet_seek(opened: OpenedRecording, plan: SeekPlan, *, ffprobe: str
                 data = _probe_output(command, stream, deadline)
             except (OSError, TypeError, ValueError):
                 raise PacketProbeUnavailable(PacketProbeUnavailable.__doc__) from None
-            return _resolve(data, plan, mdat, edit, sample_count, deadline)
+            result = _resolve(data, plan, mdat, edit, sample_count, deadline)
+            # Only an actual inspection can bind evidence to an authorized open.
+            # The init=False binding is deliberately absent from constructed copies.
+            object.__setattr__(result, "_descriptor", descriptor)
+            return result
     except OSError:
         raise PacketMediaUnavailable(PacketMediaUnavailable.__doc__) from None

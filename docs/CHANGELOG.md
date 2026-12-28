@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-28 — Verify exact decoded targets through authorized recording handles
+
+- **Files.** Added `scripts/recording_decoder.py`, `scripts/_recording_media_process.py`, and `tests/test_recording_decoder.py`. Updated `scripts/recording_packet_seek.py` to bind issued evidence to its originating open and share the bounded child runner. Extended `tests/test_recording_faults.py` with decoder isolation and updated the development handoff.
+- **Decision.** Pass the authorized descriptor to FFmpeg, floor the exact segment-relative keyframe time to microseconds for input seeking, and require exact decoded anchor and target timestamps before returning SHA-256 frame evidence. An absolute seek that exits zero with no frames fails explicitly. The caller retains the managed file through bounded child execution, cursor restoration, and snapshot verification.
+- **Verification.** The serial Windows suite passed 178 of 181 tests in 180.806 s with three POSIX-only skips. Two existing timing fixtures failed on the first run and passed on the rerun. Generated targets matched continuous-decode hashes, including both 30.030 s stream-copy segments. Sixteen decodes took 0.843 s with 178 process handles before and after. Both loopback cameras published and indexed new MP4s in 1.407 s during ten decodes. Ubuntu WSL passed 37 focused tests with ten FFmpeg-dependent skips. Tracked and new-file whitespace checks passed.
+- **Traceability and follow-up.** Supports SYS-1 / SYS-2 local access and synthetic SYS-3 / VT-1 recorder and indexer isolation. No capture, storage, catalog, or schema changes. Verify the decoder on Raspberry Pi OS with the intended FFmpeg build, recording volume, and concurrent synthetic ingest load.
+
 ### 2026-12-28 — Resolve packet timestamps and preceding keyframes on authorized recordings
 
 - **Files.** Added `scripts/recording_packet_seek.py` and `tests/test_recording_packet_seek.py`. Extended `scripts/recording_media.py` with an exclusive, position-restoring borrow and per-open seek-plan binding. Expanded `tests/test_recording_faults.py` to repeatedly inspect an older recording while both loopback cameras publish and index. Updated the development handoff.
