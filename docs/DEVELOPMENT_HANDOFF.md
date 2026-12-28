@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P2 Phase 2A Increment 2C recovers independently supported manifest offsets when rebuilding the SQLite index. The December 27 Windows smoke archive supplied 34 recordings and offset pairs for a successful rebuild on a temporary copy. Camera workers continue to hand off notifications without waiting for database writes or archive recovery. Raspberry Pi 5 deployment, sustained performance, and formal verification remain open.
+**Status.** P2 Phase 2B Increment 3A adds authorized local opening of a selected finalized recording and segment-local seek planning. Packet timestamps and keyframes are the next playback dependency. The Phase 2A December 27 Windows smoke archive supplied 34 recordings and offset pairs for an earlier rebuild on a temporary copy. Raspberry Pi 5 deployment, sustained performance, and formal verification remain open.
 
 **Evidence:** Current behavior is based on the tracked source and tests. The live trial evidence comes from the reported run and ingestion logs. Offline findings come from the subsequent read-only FFprobe and FFmpeg inspection. Earlier VLC, probe, and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -12,7 +12,7 @@ LAVN (Local Area Video Network for Home Surveillance) is an ELEC 490 residential
 - **Implemented stack:** Python 3.10+ per the README; the Windows test environment used Python 3.12.2, `python-dotenv`, and FFmpeg/FFprobe 9.1 from the Windows WinGet installation. VLC was used in the earlier handoff. ONVIF discovery is not implemented.
 - **Target:** Raspberry Pi running Raspberry Pi OS. The blueprint discusses local recording storage, FFmpeg, Wireshark, and future model tooling such as OpenCV/YOLO and a Coral USB accelerator. These are design or validation resources, not additional dependencies of the current Python prototype. Pi deployment and performance have not been demonstrated.
 
-Current path: **cameras → RTSP/TCP → two independent FFmpeg workers → optional local MP4 segments or null sink**, with local console health logs. A separate sampled detection path, event handling, and retrieval are planned.
+Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers publish local MP4s when recording is enabled and use a null sink otherwise. The local catalog supports browsing and authorized file opening. A sampled detection path and event handling are planned.
 
 ## 2. Implementation Status
 
@@ -24,6 +24,8 @@ Current path: **cameras → RTSP/TCP → two independent FFmpeg workers → opti
 | [scripts/recording.py](../scripts/recording.py) | Validates recording settings, allocates separate camera sessions, checks the camera budget and shared free space, and publishes readable, closed H.264 MP4 segments. |
 | [scripts/recording_metadata.py](../scripts/recording_metadata.py) | Segment identities and durations, strict timing validation, independent manifest-row recovery, and server timing estimates. Live capture-time estimation remains pending. |
 | [scripts/recording_index.py](../scripts/recording_index.py) | Local SQLite catalog for both cameras, with trusted publication registration, inventory filters, timing updates, and offline and incremental reconciliation. |
+| [scripts/recording_catalog.py](../scripts/recording_catalog.py) | Separate SQLite v2 reader for identity browsing, session-relative matching, and bounded coverage inspection. |
+| [scripts/recording_media.py](../scripts/recording_media.py), [scripts/_recording_media_windows.py](../scripts/_recording_media_windows.py) | Authorized, handle-relative MP4 opening and segment-local seek planning. The native Windows helper opens and verifies children relative to the parent handle. |
 | [scripts/live_recording_index.py](../scripts/live_recording_index.py) | Background service for bounded publication notifications, prioritized live registration, startup recovery, and bounded shutdown. |
 | [tests/test_ingest_cameras.py](../tests/test_ingest_cameras.py) | Standard-library unit tests for SYS-3 / NET-3 worker behavior, using mocks and synthetic inputs without physical cameras or credentials. |
 | [tests/test_recording.py](../tests/test_recording.py) | Configuration, publication, capacity, and worker tests plus optional FFmpeg tests for playable segments, graceful finalization, and truncated-file rejection. |
@@ -31,6 +33,7 @@ Current path: **cameras → RTSP/TCP → two independent FFmpeg workers → opti
 | [tests/test_recording_metadata.py](../tests/test_recording_metadata.py) | Deterministic timestamp and parser tests plus optional generated H.264 experiments with FFmpeg and FFprobe. |
 | [tests/test_recording_index.py](../tests/test_recording_index.py) | Temporary archive tests for SQLite durability, reconciliation, path safety, and structural MP4 validation. |
 | [tests/test_live_recording_index.py](../tests/test_live_recording_index.py) | Temporary archive tests for migration, trusted evidence, loss recovery, queue and scan bounds, and shutdown. |
+| [tests/test_recording_media.py](../tests/test_recording_media.py) | Disposable media-access and seek fixtures, generated H.264 replacement verification, and native filesystem safety tests. |
 | [README.md](../README.md), [.env.example](../.env.example), [.gitignore](../.gitignore), [requirements.txt](../requirements.txt) | Run instructions, tests and traceability; variable-name template with no camera credentials; exclusions for the private environment file, virtual environment, caches and recordings; dependency pin range `python-dotenv>=1.0,<2`. |
 
 **Camera-local recovery.** FFmpeg reports progress about every 0.5 s and Python polls every 0.25 s. The watchdog allows 10 s for initial progress and 4 s without progress after startup. A child launch failure, child exit, progress reader startup or pipe failure, or watchdog timeout retries only the affected camera. Retry delays are 1, 2, 4, then 5 s, with a reset to 1 s after an attempt with at least 10 s of advancing video. Healthy workers report advancing frame counts every 30 s.
@@ -41,9 +44,68 @@ Current path: **cameras → RTSP/TCP → two independent FFmpeg workers → opti
 
 **Storage limits.** Recording is opt-in and requires an existing absolute local root outside the repository, a finite byte budget, and a free-space floor. Half the configured byte budget is reserved per camera. The guard counts staged and finalized data and checks directory availability and shared volume free space before launch and about once per second during capture. A camera pauses until service restart when it reaches its allocation, observes the shared floor, or receives a recognized filesystem-full or quota error. Raw FFmpeg diagnostics stay out of logs. Recoverable directory and permission failures keep the existing camera-local backoff. A shared volume problem can affect both cameras. Polling and finalization can overshoot these thresholds, so budget headroom and keep the recording root on a private, unsynced volume. See [configuration](../README.md#enable-local-recording).
 
-**Deferred capabilities.** Seven-day retention and pruning, recording retrieval APIs, audio, inference, events, the dashboard, and a Pi service unit remain unimplemented.
+**Deferred capabilities.** Capture-UTC queries, packet-level seeking and playback, seven-day retention and pruning, audio, inference, events, the dashboard, and a Pi service unit remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P2 Phase 2B Increment 3A secure recording access and seek planning
+
+**Interfaces.** The host shares a single `RecordingMediaAccess(catalog, authorize=policy)` per catalog and supplies a trusted request context to `open_recording(SegmentId(...), context)`. The service validates the identity against the configured camera names, calls the policy with the context, identity, and `read_recording` operation, then reserves a slot and consults the catalog. Access requires an explicit `AuthorizationDecision.ALLOW`. Missing context or policy, a policy exception, and an unrecognized policy result all fail closed before recording lookup. The host is responsible for establishing the trusted context.
+
+**Result and ownership.** `OpenedRecording` owns the read-only file and exposes the immutable `MediaDescriptor(identity, media, duration_us, validation, capture, published_utc_us)`. The descriptor retains the indexed capture confidence and provenance, including unknown capture UTC, and carries publication UTC separately. Use a context manager or call the idempotent `close()`. Access to the stream is internal to trusted media code and valid for that context. Two slots per shared service cover in-flight opens and live managed files. Transient ancestor handles close before handoff. File handles and slots are released on failure and context exit. The private catalog lookup selects metadata and opening evidence together and closes its read-only transaction before any MP4 is opened. The opener runs no probes or reconciliation.
+
+**File safety.** The opener derives the finalized path from the selected canonical identity. It rejects links, special files, multiple hard links, and recording components on another volume. An indexed `valid` state must be backed by a usable file snapshot. Volume, file identity, size, and modification time must match the stored evidence, preserving the index policy for ctime-only changes. Repeated path and handle checks verify stability during opening, and the catalog location is checked again before handoff. On Windows, path and handle queries can report different ctime values. The opener compares the shared identity, size, and modification time across both queries and checks each query's full snapshot separately for change.
+
+**Platform scope.** Windows uses single-component `NtCreateFile` opens rooted in held directory handles. It inspects native handle attributes and volume/file IDs and refuses reparse points. Directory handles disallow delete sharing during opening, and the file handle shares read access only. POSIX traverses with directory-relative `os.open`, `O_DIRECTORY`, and `O_NOFOLLOW`, then checks the resulting file descriptor with `fstat`. Unsupported filesystems or missing primitives fail closed. The reader pins the catalog and archive root identity. Camera and finalized directory identity are checked during opening because the index does not store their historical identities. Metadata fingerprints cannot prove bytes are unchanged if relevant metadata and identity are preserved. On POSIX an authorized file remains bound to its inode and another writer with suitable permissions may still change that inode after handoff. [Microsoft NtCreateFile](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile), [GetFileInformationByHandleEx](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex), [FILE_ID_INFO](https://learn.microsoft.com/en-us/windows/desktop/api/winbase/ns-winbase-file_id_info).
+
+**Seek planning.** `plan_seek(descriptor, SeekRequest(domain, position_us))` returns a frozen `SeekPlan(identity, domain, requested_position_us, local_position_us, duration_us, session_media)` for one selected segment. Session-relative positions must fall inside the stored half-open interval and produce a segment offset within the independently supported duration after subtracting the interval start. Segment-relative positions are checked directly against `[0, duration_us)` and can be planned when session offsets are unknown. Both use integer microseconds. When duration and interval disagree, an unrepresentable position raises a typed error. Overlaps require the caller to select one identity. Actual packet PTS, keyframe lookup, and decode begin in Increment 3B.
+
+**Typed boundary.** `MediaAccessError` subclasses distinguish authorization denial and unavailability (`MediaAuthorizationDenied`, `MediaAuthorizationUnavailable`), absent rows (`RecordingNotIndexed`), ineligible rows or missing media (`RecordingMissing`, `RecordingInvalid`, `RecordingUnverified`), insufficient provenance (`RecordingProvenanceUnavailable`), changed files (`RecordingChanged`), unsafe locations (`UnsafeMediaLocation`), OS failures (`MediaOpenUnavailable`), resource limits (`MediaResourceLimit`), and closed handles (`MediaHandleClosed`). `MediaInternalError` covers unexpected open failures and logs the exception class without storage paths. Catalog exceptions map as follows.
+
+| Catalog exception | Media exception |
+| --- | --- |
+| `InvalidArgument` | `InvalidMediaIdentity` |
+| `CatalogBusy` | `MediaCatalogBusy` |
+| `CatalogUnavailable` | `MediaCatalogUnavailable` |
+| `CatalogReplaced` | `MediaCatalogReplaced` |
+| `CatalogIncompatible` | `MediaCatalogIncompatible` |
+| `QueryBudgetExceeded` | `MediaCatalogTimeout` |
+
+`SeekPlanningError` subclasses are `InvalidSeekRequest`, `SeekSelectionRequired`, `SeekOffsetsUnknown`, `SeekOutOfRange`, `SeekPositionUnrepresentable`, and `SeekMediaUnavailable`.
+
+**Focused verification.** The Windows media tests passed 22 checks with one POSIX-only skip. A generated two-second H.264 file opened in 15.43 ms. Replacing it after catalog lookup with a different file of the same size, duration, and modification time raised `RecordingChanged`. A separate sequence of 100 opens took 0.726 s with 171 process handles before and after, and each closed descriptor rejected `fstat`. An exclusive SQLite lock returned `MediaCatalogBusy` in 316.0 ms, and opening succeeded after release. These are fixture measurements. The SQLite timeout and cooperative budget cannot preempt a Windows native lock wait.
+
+**Complete Windows regression.** `py -B -m unittest discover -s tests -v` ran 156 tests in 161.490 s with 155 passing and the POSIX-only leaf-symlink case skipped. Python 3.12.2 used SQLite 3.43.1, FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. The generated MP4 opened in 5.57 ms, the 100-open run took 0.316 s with 181 process handles before and after, and an exclusive SQLite lock returned the typed busy error in 318.3 ms. In the new loopback test, both cameras finalized and indexed another segment within 1.062 s of the start of observation with the earlier recording handle still open. The test's limit was 8 s and both workers retained their original process launch counts. This supports synthetic SYS-3 / VT-1 isolation. The physical cameras and December 27 archive were outside this test. `git diff --check` passed.
+
+**POSIX verification.** `wsl -d Ubuntu -- python3 -B -m unittest discover -s tests -p test_recording_media.py` passed 22 checks in 0.870 s with one skip for the generated-H.264 fixture because Linux FFmpeg and FFprobe were unavailable. The POSIX parent-link and leaf-link substitutions were rejected. The 100-open trial took 0.205 s and held the observed descriptor count at four. Exclusive SQLite lock contention returned the typed error in 51.4 ms. Raspberry Pi OS and the intended recording volume still need verification.
+
+### P2 Phase 2B Increment 2 session-relative catalog queries
+
+**Implemented.** `query_media(SessionRef(...), MediaInterval(start_us, end_us), page=...)` returns every indexed interval with `media_start_us < end_us` and `media_end_us > start_us` across numeric sequence pages. It preserves all validation states and the stored timing metadata. `inspect_media_coverage(...)` independently groups all intersecting endpoint events before counting candidates and structurally valid candidates. Both responses include evidence for session presence, unknown-offset count, leading or internal sequence holes, reported extent, and advisory index freshness. A valid zero-length window returns an empty result without SQLite work. The reader rejects reversed, negative, non-integer, and out-of-range bounds.
+
+**Coverage and bounds.** `reported` spans have one or more known candidates, including overlapping and nonvalid rows. A span with zero candidates is `uncovered_reported` only inside the observed extent of a known session with no detected sequence or offset uncertainty and an observed-current index. Otherwise it is `indeterminate` with reasons. A gap in the reported timeline does not establish media loss. The 24-hour coverage window and 4,096-intersecting-row projection limit return explicit indeterminate outcomes when exceeded. The reader uses one extra row to detect a candidate overflow and avoids sweeping any incomplete candidate set. The default page contains at most 100 hits or spans and the maximum is 200. Cursor authentication binds operation, camera, session, window and continuation to the pinned reader. Coverage continuation recomputes the original window so intervals active at the resume point contribute to the counts. Each page has its own SQLite read snapshot, and coverage computation runs after closing the SQLite connection.
+
+**Windows contention investigation.** Using SQLite 3.43.1 on a disposable catalog, a local `py -B -` diagnostic timed eight calls each with no writer lock, an independent `BEGIN IMMEDIATE` writer, and an independent `BEGIN EXCLUSIVE` writer in the same process. Idle calls took 0.896–2.041 ms and reserved-lock calls took 0.846–1.172 ms. Under the exclusive lock, the first database read (`PRAGMA application_id`) took 322.045–347.381 ms and the call returned `CatalogBusy` in 322.737–348.507 ms. Connection open took 0.142–0.460 ms, deferred `BEGIN` took 0.002–0.006 ms, and harness setup and cleanup took 0.055–0.124 ms. The application browse statement was never reached. The configured 50 ms SQLite busy timeout and 150 ms cooperative progress-handler budget cannot impose a wall-clock deadline on a native lock wait. No reader-latency change or recorder/writer change was needed for this finding.
+
+**Synthetic scale and concurrency.** The Windows regression fixture used 40,320 metadata rows for two cameras at 30 s per segment. A late-session search returned 201 hits in two pages of 200 and one in 50.6 ms end-to-end across both calls. A 24-hour coverage sweep returned one span in 32.7 ms end-to-end. Its 2,880-row SQL projection and fetch took 12.7 ms when measured separately. `EXPLAIN QUERY PLAN` used the existing camera/session key with no temporary sort. An isolated 4,096-candidate overlap sweep peaked at 990 KiB in Python allocation tracing, excluding the input projection and SQLite memory. Tests verified that a concurrent writer could not split a hit page from its session evidence. Both loopback cameras also continued publishing during the existing held-read drill. All measurements used disposable fixtures on Windows.
+
+**Regression.** `py -B -m unittest discover -s tests -v` passed all 132 tests in 156.967 s with SQLite 3.43.1, FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. Thirteen new tests cover exact boundaries, overlaps and gaps, sparse and unknown metadata, limits and authenticated continuation, a concurrent writer, typed lock contention, and equivalence after rebuilding an index from generated H.264 media. Existing read-only and synthetic recorder/indexer fault tests passed. `git diff --check` passed.
+
+**Retrieval follow-up.** Increment 3A consumes a catalog identity and revalidates the file at open time. Increment 3B will map the planned position onto the selected segment's packet timeline. The December 27 physical-camera archive was outside the retrieval tests.
+
+### P2 Phase 2B Increment 1 read-only recording catalog
+
+**Public interface.** Construct `RecordingCatalog(approved_root, camera_ids=..., status_provider=...)` for an existing local archive outside Git. `get_recording(SegmentId(...))` returns a `Lookup` whose `entry=None` means no indexed row. An indexed `missing`, `invalid`, or `unverified` row remains visible. `list_recordings(camera_id, page=...)`, `list_sessions(camera_id, page=...)`, and `list_segments(SessionRef(...), page=..., offsets="all"|"unknown")` return bounded `Page` results. Recording entries expose structured canonical identity, stored media interval and duration, validation state, capture confidence and provenance, and separately stored publication UTC. Session entries are camera/session references. The catalog observes indexed rows and does not inspect whether the corresponding MP4 can currently be opened.
+
+**SQLite and cursor semantics.** The reader opens the pinned existing database with `mode=ro` and `query_only`, checks the SQLite application ID and schema version, and refuses WAL headers or sidecars before opening SQLite. The reader validates the archive root, index directory, database and journal paths and checks for replacement. It uses one short read transaction per request. The recorder, writer, reconciliation and schema remain unchanged. Pages default to 100 and accept 1–200 entries. The reader fetches at most one extra row to detect continuation. It seeks on session and sequence for camera browsing, session ID for session discovery, and numeric sequence for session browsing. The cursor is authenticated with a per-reader key, scoped to operation, camera, session, and offset filter, and tied to the reader's pinned database. Reopening the reader expires its cursors. Concurrent writes may change later pages. Each page observes its own SQLite snapshot.
+
+**Resource limits and evidence.** Share one catalog per service. It admits at most two concurrent reads, configures a SQLite busy timeout of up to 50 ms, and applies a 150 ms cooperative query budget. Native filesystem or SQLite lock calls can outlast that budget before control returns. Typed errors distinguish lock contention, budget exhaustion, unsafe or unavailable storage, replacement, incompatible data, and invalid arguments or cursors. A supplied in-process status provider is sampled outside read slots and transactions. Its evidence can be observed current, incomplete, or unknown. A standalone reader defaults to unknown freshness. Camera threads remain outside the catalog, and SQLite contention can temporarily delay background index commits.
+
+**Focused Windows evidence.** `py -B -m unittest discover -s tests -p test_recording_catalog.py -v` passed 13 tests in 4.196 s with SQLite 3.43.1. Traversal of 40,320 synthetic rows across two cameras and two sessions per camera took 1.891 s across 202 pages, with at most 200 returned entries per page and exactly-once ordering. `EXPLAIN QUERY PLAN` on the actual lookup and browse statements reported index searches and no temporary sort. The instrumented long SQL statement was interrupted in 156 ms. A separate lock diagnostic confirmed a 50 ms SQLite busy setting, but direct SQLite access under a native Windows exclusive lock took 323.61 ms to return `SQLITE_BUSY`. The catalog returned `CatalogBusy` in 328.4 ms under that lock. These timings describe synthetic Windows fixtures.
+
+**Full Windows regression.** `py -B -m unittest discover -s tests -v` passed 119 tests in 142.454 s with SQLite 3.43.1, FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. In the added isolation drill, both synthetic H.264 RTSP feeds published during an intentionally held 1.328 s catalog read transaction. After release, the catalog reported a budget error and the background index caught up. This supports synthetic SYS-3 / VT-1 fault isolation. It is not a catalog latency sample or a Raspberry Pi result. `git diff --check` passed. The December 27 physical-camera archive was outside this test.
+
+**Retrieval follow-up.** Increment 2 adds session-relative interval and coverage queries. Catalog presence does not establish current file availability or complete archive coverage. Capture UTC can remain unknown. Target-volume validation, Raspberry Pi performance, and formal V&V remain open.
 
 ### P2 Phase 2A Increment 2C independent manifest recovery
 
@@ -261,12 +323,12 @@ The tests used locally configured IP addresses and Tapo Camera Accounts. The cur
 | NET-3 / VT-2 | Re-establish a lost stream within 30 s | **Partially demonstrated on Windows:** both physical cameras recovered automatically. Manual power restoration to the streaming log took 24.669 s and 23.774 s. Power removal to the unavailable log took 6.967 s and 5.889 s, exceeding the separate 5 s loss-report target in both runs. The loss-report acceptance definition, RTSP reachability timing, and Pi 5 behavior remain open. |
 | SYS-4, DET-3 / VT-4; DET-1 / VT-3 | Selectable models through a common adapter; default-model benchmark. Table 4 summarizes ≥90% true positives; Table 1 includes a ±5% expression. | **Deferred:** implement/test default and alternative models without engine changes; confirm benchmark acceptance interpretation before formal sign-off. §4 specifies 100 pre-labeled clips. |
 | CLP-1 / VT-5; STO-1 / VT-6 | 2 ± 1-minute event clips including pre-roll; seven-day rolling retention within stated tolerance | **Foundational recording demonstrated:** live MP4 publication and offline adjacent-segment assembly succeeded. Event clips, pre-roll and rolling retention remain deferred. The observed budget overshoot must be addressed or bounded before STO-1 / VT-6 verification. |
-| SYS-1, SYS-2, SEC-2 / VT-8 | On-prem processing/storage, no video sent to internet-hosted services, authenticated dashboard | **Local output implemented:** recorder and SQLite index write to the local recording volume. Deployment egress and dashboard authentication remain untested. |
+| SYS-1, SYS-2, SEC-2 / VT-8 | On-prem processing/storage, no video sent to internet-hosted services, authenticated dashboard | **Local output and file access implemented:** the recorder and SQLite index use the local recording volume, and an injected host policy gates media opening. Deployment egress and dashboard authentication remain untested. |
 | SYS-5 / VT-9; SYS-6 / VT-7; SYS-7 / VAL-1 | Live dashboard feeds within 5 s; event notification within 30 s of confirmation; setup within 5 min and integrated residential workflow | **Deferred:** the associated end-to-end capabilities are not implemented. |
 
 ## 6. Current Repository State
 
-**Implementation baseline for this handoff.** Increment 2B builds on the standalone index in commit `e6ef814`. The historical physical-camera trial and DTS investigation cover the earlier recorder. Increment 2B evidence comes from temporary archives and synthetic inputs.
+**Implementation baseline for this handoff.** Phase 2B builds on the Phase 2A index and manifest recovery tracked in `4eeadff`. The retrieval tests use temporary archives and synthetic records and feeds.
 
 ```text
 LAVN/
@@ -288,6 +350,9 @@ LAVN/
     recording_metadata.py
     recording_index.py
     live_recording_index.py
+    recording_catalog.py
+    recording_media.py
+    _recording_media_windows.py
   tests/
     test_ingest_cameras.py
     test_recording.py
@@ -295,6 +360,9 @@ LAVN/
     test_recording_metadata.py
     test_recording_index.py
     test_live_recording_index.py
+    test_recording_catalog.py
+    test_recording_media_queries.py
+    test_recording_media.py
 ```
 
 The local `.env`, `.venv/`, and Python caches are ignored; `recordings/` is also excluded by policy. Provide the existing private camera settings separately on the Pi, not through Git. Install FFmpeg and FFprobe on PATH (on Raspberry Pi OS: `sudo apt install ffmpeg`). With the target virtual environment activated:
@@ -325,11 +393,11 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | Define and validate clock evidence and unknown-time policy for retrieval. | Verify live RTSP packet association, including reordered video and reconnects. Define how the time-range interface handles recordings whose capture UTC remains unknown. |
-| 2 | Implement local recording retrieval. | Retrieve finalized files by camera and time range. Verify ordering, seeking, and gap behavior across session boundaries. |
+| 1 | Implement Increment 3B packet-level seeking using the managed media handle. | Map segment-local offsets to actual PTS and seekable keyframes, including generated files with nonzero first timestamps. Repeat file safety checks on Raspberry Pi OS and the intended recording volume. |
+| 2 | Validate clock evidence and unknown-time policy for capture-UTC retrieval. | Verify live RTSP packet association across reordered video and reconnects before enabling capture-UTC queries. |
 | 3 | Deploy on the Raspberry Pi 5 and verify physical recovery. | Check camera profiles, ONVIF discovery, 1080p feasibility, and POSIX SIGTERM cleanup. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 4 | Implement retention and storage-capacity management. | Measure camera bitrate and usable Pi storage. Bound or mitigate recording-budget overshoot before verifying STO-1 / VT-6, and check that retention preserves intended recordings. |
 | 5 | Prototype the detector input separately from recording, then define the common model adapter. | Verify that the 5 fps default reaches 4–6 fps at the detection input under concurrent load. Check frame age and recording performance with a slow model. Compare primary sampling with the secondary source and test two compatible models. |
 | 6 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** Define time-range retrieval and validate the clock evidence needed to place recordings on a UTC timeline. Pi 5 recovery and sustained operation remain deployment verification priorities. NET-2 stays open until a detection sampler can be tested.
+**Next milestone.** Verify packet-level timestamp and keyframe mapping for the selected recording. Pi 5 recovery and sustained operation remain deployment verification priorities. NET-2 stays open until a detection sampler can be tested.

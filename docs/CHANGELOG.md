@@ -9,6 +9,28 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-28 — Authorize local recording access and plan segment-relative seeks
+
+- **Files.** Added `scripts/recording_media.py`, `scripts/_recording_media_windows.py`, and `tests/test_recording_media.py`. Extended `scripts/recording_catalog.py` with a private snapshot lookup and `tests/test_recording_faults.py` with a held-media isolation drill. Updated the development handoff.
+- **Decision.** Require the host's explicit policy decision before catalog lookup. Return a managed read-only handle after handle-relative traversal and verification against the stored file snapshot. A shared service holds up to two media resources. The seek planner uses exact half-open integer microsecond bounds for one selected segment. The SQLite v2 schema and recorder/index writer are unchanged.
+- **Verification.** Windows ran 156 tests in 161.490 s with 155 passing and one POSIX-only skip. The generated H.264 open took 5.57 ms and rejected a same-size, same-duration replacement. One hundred opens took 0.316 s with 181 process handles before and after. An exclusive lock returned typed busy in 318.3 ms, and both loopback cameras finalized and indexed new files in 1.062 s with an earlier MP4 held open. Ubuntu WSL passed 22 focused tests and skipped the generated-media fixture because Linux FFmpeg and FFprobe were unavailable. `git diff --check` passed.
+- **Traceability and follow-up.** Supports local access under SYS-1 / SYS-2 and synthetic two-camera isolation under SYS-3 / VT-1. Increment 3B will map local offsets to packet timestamps and seekable keyframes. Raspberry Pi OS and the target recording volume still need verification. All Increment 3A evidence uses disposable fixtures.
+
+### 2026-12-27 — Query session-relative recording intervals and coverage
+
+- **Files.** Extended `scripts/recording_catalog.py`, added `tests/test_recording_media_queries.py`, and updated the development handoff and changelog.
+- **Decision.** Keep exact half-open offsets and all matching states within a camera session. Report overlaps by counting active intervals, classify unestablished coverage as indeterminate, and bound coverage windows, candidate lists, and keyset pages. The schema and writer remain unchanged.
+- **Windows verification.** All 132 tests passed in 156.967 s with SQLite 3.43.1, FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. On a 40,320-row fixture, a 24-hour coverage call took 32.7 ms end-to-end and its projection took 12.7 ms separately. The 4,096-candidate sweep used 990 KiB of traced Python allocations, excluding its input rows and SQLite memory. `git diff --check` passed.
+- **Contention.** Eight exclusive-lock trials returned typed busy errors in 322.737–348.507 ms. The first SQLite read consumed nearly all the delay. The cooperative statement budget cannot preempt the native wait. The recorder and writer fault tests maintained synthetic two-camera isolation under SYS-3 / VT-1.
+- **Follow-up.** Supports local catalog access under SYS-1 / SYS-2. Secure media opening and segment-local seeking come next. Capture-UTC retrieval, current file availability checks and Pi performance remain open.
+
+### 2026-12-27 — Add a read-only recording catalog for identity browsing
+
+- **Files.** Added `scripts/recording_catalog.py` and `tests/test_recording_catalog.py`, extended `tests/test_recording_faults.py`, and updated the development handoff and changelog.
+- **Decision.** Add a dedicated reader for existing SQLite v2 rollback databases. Exact lookup and bounded camera, session, and segment pages expose canonical identities and stored timing evidence. Authenticated keyset cursors bind scope to the pinned reader. No recorder or index writer changes.
+- **Evidence.** All 119 Windows tests passed in 142.454 s with FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. A synthetic 40,320-row catalog traversed in 202 pages with a maximum of 200 returned entries. Both loopback cameras published during an intentionally held 1.328 s read. The 50 ms SQLite busy setting did not cap native Windows lock latency. `git diff --check` passed.
+- **Traceability and follow-up.** Supports local access under SYS-1 / SYS-2 and synthetic SYS-3 / VT-1 fault isolation. Session-relative queries, current file availability checks, capture-UTC retrieval and target-hardware verification remain open.
+
 ### 2026-12-27 — Recover recording offsets from independent manifest rows
 
 - **Files.** Updated `scripts/recording_metadata.py`, `scripts/recording_index.py`, their test modules, and the development documentation.

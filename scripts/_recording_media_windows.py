@@ -1,0 +1,125 @@
+"""Native Windows single-component opens for the local media service."""
+
+import ctypes as ct
+from ctypes import wintypes as w
+import msvcrt
+import os
+import stat
+
+
+_SHARE_READ = 1
+_SHARE_WRITE = 2
+_READ_ATTRIBUTES = 0x80
+_READ_DATA_OR_LIST_DIRECTORY = 1
+_SYNCHRONIZE = 0x100000
+_READ = _READ_ATTRIBUTES | _READ_DATA_OR_LIST_DIRECTORY | _SYNCHRONIZE
+_OPEN_EXISTING = 3
+_FILE_OPEN = 1
+_OPEN_REPARSE_POINT = 0x00200000
+_BACKUP_SEMANTICS = 0x02000000
+_SYNCHRONOUS_IO_NONALERT = 0x20
+_CASE_INSENSITIVE = 0x40
+_FILE_ATTRIBUTE_TAG_INFO = 9
+_FILE_ID_INFO = 18
+_FILE_TYPE_DISK = 1
+_INVALID_HANDLE = ct.c_void_p(-1).value
+
+
+class UnsafeWindowsPath(Exception):
+    """The opened Windows object cannot safely be used as an archive component."""
+
+
+class _UnicodeString(ct.Structure):
+    _fields_ = [("length", w.USHORT), ("capacity", w.USHORT), ("buffer", w.LPWSTR)]
+
+
+class _ObjectAttributes(ct.Structure):
+    _fields_ = [("length", w.ULONG), ("root", w.HANDLE), ("name", ct.POINTER(_UnicodeString)),
+                ("flags", w.ULONG), ("security", ct.c_void_p), ("qos", ct.c_void_p)]
+
+
+class _IoStatus(ct.Structure):
+    _fields_ = [("status_or_pointer", ct.c_void_p), ("information", ct.c_size_t)]
+
+
+class _Attributes(ct.Structure):
+    _fields_ = [("attributes", w.DWORD), ("tag", w.DWORD)]
+
+
+class _FileId(ct.Structure):
+    _fields_ = [("volume", ct.c_uint64), ("file_id", ct.c_ubyte * 16)]
+
+
+_kernel = ct.WinDLL("kernel32", use_last_error=True)
+_ntdll = ct.WinDLL("ntdll")
+_kernel.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ct.c_void_p, w.DWORD, w.DWORD, w.HANDLE]
+_kernel.CreateFileW.restype = w.HANDLE
+_kernel.GetDriveTypeW.argtypes = [w.LPCWSTR]
+_kernel.GetDriveTypeW.restype = w.UINT
+_kernel.GetFileType.argtypes = [w.HANDLE]
+_kernel.GetFileType.restype = w.DWORD
+_kernel.GetFileInformationByHandleEx.argtypes = [w.HANDLE, ct.c_int, ct.c_void_p, w.DWORD]
+_kernel.GetFileInformationByHandleEx.restype = w.BOOL
+_kernel.CloseHandle.argtypes = [w.HANDLE]
+_kernel.CloseHandle.restype = w.BOOL
+_ntdll.NtCreateFile.argtypes = [
+    ct.POINTER(w.HANDLE), w.DWORD, ct.POINTER(_ObjectAttributes), ct.POINTER(_IoStatus),
+    ct.c_void_p, w.ULONG, w.ULONG, w.ULONG, w.ULONG, ct.c_void_p, w.ULONG,
+]
+_ntdll.NtCreateFile.restype = w.LONG
+_ntdll.RtlNtStatusToDosError.argtypes = [w.LONG]
+_ntdll.RtlNtStatusToDosError.restype = w.ULONG
+
+
+def close_handle(handle):
+    _kernel.CloseHandle(handle)
+
+
+def open_drive(anchor):
+    # Fixed and removable local disks only.
+    if _kernel.GetDriveTypeW(anchor) not in (2, 3):
+        raise UnsafeWindowsPath
+    handle = _kernel.CreateFileW(anchor, _READ, _SHARE_READ | _SHARE_WRITE, None, _OPEN_EXISTING,
+                                 _OPEN_REPARSE_POINT | _BACKUP_SEMANTICS, None)
+    if handle == _INVALID_HANDLE:
+        raise ct.WinError(ct.get_last_error())
+    return handle
+
+
+def open_child(parent, name, *, directory):
+    if name in ("", ".", "..") or any(character in name for character in "\\/\0:"):
+        raise UnsafeWindowsPath
+    buffer = ct.create_unicode_buffer(name)
+    size = len(name.encode("utf-16-le"))
+    text = _UnicodeString(size, size + 2, ct.cast(buffer, w.LPWSTR))
+    obj = _ObjectAttributes(ct.sizeof(_ObjectAttributes), parent, ct.pointer(text), _CASE_INSENSITIVE)
+    ios = _IoStatus()
+    handle = w.HANDLE()
+    share = _SHARE_READ | (_SHARE_WRITE if directory else 0)
+    # One component relative to the held parent. Open reparse objects themselves
+    # so the caller can reject their attributes on the actual returned handle.
+    result = _ntdll.NtCreateFile(ct.byref(handle), _READ, ct.byref(obj), ct.byref(ios), None,
+                                 0, share, _FILE_OPEN, _OPEN_REPARSE_POINT | _SYNCHRONOUS_IO_NONALERT,
+                                 None, 0)
+    if result < 0:
+        raise ct.WinError(_ntdll.RtlNtStatusToDosError(result))
+    return handle.value
+
+
+def checked_identity(handle, *, directory):
+    attrs = _Attributes()
+    if not _kernel.GetFileInformationByHandleEx(handle, _FILE_ATTRIBUTE_TAG_INFO, ct.byref(attrs), ct.sizeof(attrs)):
+        raise ct.WinError(ct.get_last_error())
+    if (attrs.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or bool(attrs.attributes & stat.FILE_ATTRIBUTE_DIRECTORY) != directory
+            or _kernel.GetFileType(handle) != _FILE_TYPE_DISK):
+        raise UnsafeWindowsPath
+    info = _FileId()
+    if not _kernel.GetFileInformationByHandleEx(handle, _FILE_ID_INFO, ct.byref(info), ct.sizeof(info)):
+        raise ct.WinError(ct.get_last_error())
+    return info.volume, int.from_bytes(bytes(info.file_id), "little")
+
+
+def to_read_fd(handle):
+    """Transfer ownership to a non-inheritable read-only CRT descriptor."""
+    return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)

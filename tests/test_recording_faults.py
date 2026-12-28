@@ -1,6 +1,7 @@
 """Loopback RTSP recording fault drills for SYS-3, NET-3 and STO-1."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import ctypes
 import errno
@@ -27,7 +28,9 @@ from camera_config import Camera
 import ingest_cameras
 from live_recording_index import LiveRecordingIndex
 import recording
-from recording_index import RecordingIndex
+from recording_catalog import CatalogBusy, QueryBudgetExceeded, RecordingCatalog
+from recording_index import RecordingIndex, ValidationState
+from recording_media import AuthorizationDecision, RecordingMediaAccess
 
 
 LOOPBACK = "127.0.0.1"
@@ -469,6 +472,84 @@ class RecordingFaultTests(unittest.TestCase):
                 self.assert_playable(self.files(name))
         print(f"Budget samples (limit, camera, final bytes, overshoot): {samples}; "
               f"maximum overshoot {max(sample[3] for sample in samples)} bytes")
+
+    def test_slow_catalog_read_does_not_block_either_camera(self):
+        names = ("camera-1", "camera-2")
+        self.start_service("slow-catalog", indexing=True)
+        self.wait_for(lambda: all(self.files(name) for name in names), "both cameras to publish")
+        self.wait_for(lambda: self.log(self.service_log).count("fixture SQLite registration") >= 2,
+                      "initial index commits")
+        catalog = RecordingCatalog(self.archive, camera_ids=names)
+        snapshot_open, release = Event(), Event()
+
+        def hold_snapshot(db):
+            db.execute("SELECT count(*) FROM recordings").fetchone()
+            snapshot_open.set()
+            if not release.wait(12):
+                raise AssertionError("fixture did not release the catalog snapshot")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            held = pool.submit(catalog._read, hold_snapshot)
+            try:
+                self.assertTrue(snapshot_open.wait(3))
+                started = monotonic()
+                before = {name: set(self.files(name)) for name in names}
+                self.wait_for(lambda: all(set(self.files(name)) - before[name] for name in names),
+                              "both cameras to publish during a held SQLite read", timeout=8)
+                elapsed = monotonic() - started
+                self.assertFalse(held.done())
+                self.assertEqual(self.launches(), dict.fromkeys(names, 1))
+                new = {path.relative_to(self.archive).as_posix() for name in names
+                       for path in set(self.files(name)) - before[name]}
+            finally:
+                release.set()
+            with self.assertRaises(QueryBudgetExceeded):
+                held.result(timeout=3)
+        def caught_up():
+            try:
+                indexed = {item.identity.relative_path for name in names
+                           for item in catalog.list_recordings(name).items}
+            except CatalogBusy:
+                return False
+            return new <= indexed
+
+        self.wait_for(caught_up, "the index to catch up after release")
+        self.stop_service(signal.SIGTERM)
+        print(f"Catalog held an open read snapshot for {elapsed:.3f} s while both loopback cameras published")
+
+    def test_held_media_reader_does_not_block_either_camera_or_indexer(self):
+        names = ("camera-1", "camera-2")
+        self.start_service("held-media", indexing=True)
+        self.wait_for(lambda: self.log(self.service_log).count("fixture SQLite registration") >= 2,
+                      "initial index commits")
+        catalog = RecordingCatalog(self.archive, camera_ids=names)
+
+        def valid_identities(name):
+            try:
+                return {item.identity for item in catalog.list_recordings(name).items
+                        if item.validation is ValidationState.VALID}
+            except CatalogBusy:
+                return set()
+
+        before = {}
+
+        def initial_records():
+            before.update((name, valid_identities(name)) for name in names)
+            return all(before.values())
+
+        self.wait_for(initial_records, "a valid indexed recording from each camera")
+        access = RecordingMediaAccess(catalog, authorize=lambda *_: AuthorizationDecision.ALLOW)
+        selected = min(before[names[0]], key=lambda identity: (identity.session_id, identity.segment_seq))
+        with access.open_recording(selected, object()) as opened:
+            started = monotonic()
+            self.wait_for(lambda: all(valid_identities(name) - before[name] for name in names),
+                          "both cameras to finalize and index while the media handle is held", timeout=8)
+            elapsed = monotonic() - started
+            self.assertEqual(self.launches(), dict.fromkeys(names, 1))
+            self.assertEqual(opened._media_stream().read(8)[4:8], b"ftyp")
+        self.stop_service(signal.SIGTERM)
+        print(f"Both loopback cameras finalized and indexed new segments in {elapsed:.3f} s "
+              "with an older media handle still open")
 
 
 if __name__ == "__main__":
