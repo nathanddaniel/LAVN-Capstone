@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P2 Phase 2C Increment 1 adds loopback-only HTTP delivery and native browser playback of a selected authorized finalized recording. The Phase 2B catalog, managed-handle access, packet mapping, and exact target decode passed the Windows development gate. Raspberry Pi verification is deferred until the power supply is available, expected in approximately 1.5 weeks as reported on December 28, 2026. Deployment and formal verification remain open.
+**Status.** P2 Phase 2C Increment 2 adds authorized camera, session, and segment navigation to the local recording browser. The Phase 2B retrieval path and Phase 2C.1 range delivery passed the Windows development gate. Raspberry Pi verification is deferred until the power supply is available, expected in approximately 1.5 weeks as reported on December 28, 2026. Deployment and formal verification remain open.
 
 **Evidence:** Current behavior is based on the tracked source and tests. The live trial evidence comes from the reported run and ingestion logs. Offline findings come from the subsequent read-only FFprobe and FFmpeg inspection. Earlier VLC, probe, and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -28,7 +28,7 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 | [scripts/recording_media.py](../scripts/recording_media.py), [scripts/_recording_media_windows.py](../scripts/_recording_media_windows.py) | Authorized, handle-relative MP4 opening and segment-local seek planning. The native Windows helper opens and verifies children relative to the parent handle. |
 | [scripts/recording_packet_seek.py](../scripts/recording_packet_seek.py) | Bounded FFprobe inspection over an authorized file descriptor and exact packet timestamp and keyframe resolution. |
 | [scripts/recording_decoder.py](../scripts/recording_decoder.py), [scripts/_recording_media_process.py](../scripts/_recording_media_process.py) | Verify a decoded target PTS and SHA-256 frame hash. Share bounded child-process handling between FFprobe and FFmpeg. |
-| [scripts/recording_http.py](../scripts/recording_http.py), [scripts/recording_http_ui/](../scripts/recording_http_ui/) | Loopback development HTTP browsing and single-file byte-range delivery with a native browser player. |
+| [scripts/recording_http.py](../scripts/recording_http.py), [scripts/recording_http_ui/](../scripts/recording_http_ui/) | Loopback development HTTP session and segment browsing, and single-file byte-range delivery with a native browser player. |
 | [scripts/live_recording_index.py](../scripts/live_recording_index.py) | Background service for bounded publication notifications, prioritized live registration, startup recovery, and bounded shutdown. |
 | [tests/test_ingest_cameras.py](../tests/test_ingest_cameras.py) | Standard-library unit tests for SYS-3 / NET-3 worker behavior, using mocks and synthetic inputs without physical cameras or credentials. |
 | [tests/test_recording.py](../tests/test_recording.py) | Configuration, publication, capacity, and worker tests plus optional FFmpeg tests for playable segments, graceful finalization, and truncated-file rejection. |
@@ -53,6 +53,25 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and playback, LAN deployment, live streaming, seven-day retention, capture-UTC calibration, audio, inference, events, the dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P2 Phase 2C Increment 2 session-aware recording browser
+
+**Run locally.** Use the same loopback service and token prompt described in Increment 2C.1. After sign-in, select a camera, a session, and a recording. Separate previous and next buttons page through sessions and recordings. The selected segment panel shows its canonical session and sequence, human-readable duration, session-relative interval, validation state, capture UTC confidence, and publication UTC. Session identifiers are labels for grouping. The page displays only the selected segment's stored interval and preserves unknown offsets.
+
+| Added GET route | Response |
+| --- | --- |
+| `/api/cameras/{camera}/sessions?limit=20&cursor=...` | `items` with canonical `camera_id` and `session_id`, plus `next_cursor` or `null`. |
+| `/api/cameras/{camera}/sessions/{session}/segments?limit=20&cursor=...` | `items` with the same identity, duration, interval, validation, and timing fields as the camera-wide listing, plus `next_cursor` or `null`. |
+
+**Authorization and paging.** The HTTP adapter authenticates before either discovery route retrieves metadata. Whole-camera grants reuse the catalog's `list_sessions()` and `list_segments()` keyset queries. For exact-recording grants, the adapter looks up only configured identities. A session appears after at least one permitted row is observed. An existing and an absent session outside the grant both return 403. The page limit is 20. Restricted session listing checks at most 20 identities per request. It can return an empty page with a continuation when none of the checked approved identities have an indexed row. The adapter signs opaque cursors per server instance and binds them to the operation, camera, session and grant scope. Reused cursors outside that scope return 400. Existing camera-wide listing and original MP4 delivery routes retain their response formats. The two-media-handle limit still applies.
+
+**Browser state.** Changing the camera, session, or page clears the previous selection and unloads its video. A navigation revision and canceled metadata fetches prevent late responses from overwriting the current UI. Non-valid entries remain inspectable as metadata and never start media. When native playback fails, the page checks the same authorized endpoint with HEAD to distinguish stale authorization, unavailable recordings, and temporary service failures. A 401 clears the protected UI and returns to sign-in. Temporary failures offer a retry in the current selection. The browser uses its native controls and serves the selected file through existing single-range delivery.
+
+**Focused Windows verification.** With Chrome enabled through `LAVN_TEST_BROWSER`, `py -B -m unittest discover -s tests -p test_recording_http.py -v` passed all 14 checks in 8.633 s. The API cases covered unknown offsets and capture UTC, distinct validation states, unauthorized existing and absent sessions, out-of-scope cursors, and the restricted 20-lookup budget. Chrome used generated H.264 fixtures with 21 sessions and 21 segments in the first session. It exercised both pagers, an empty approved camera, an unverified segment, late responses after camera and session switches, media 503 retry, and media 401 reauthentication with protected state cleared. It paused playback at 0.31 s, sought to seven seconds, and resumed past 7.31 s. Native media requests returned 401 before sign-in and 206 after.
+
+**Complete Windows verification.** `py -B -m unittest discover -s tests -v` ran 196 tests in 186.410 s. There were 193 passes, three POSIX-only skips, and zero failures. Chrome and the MediaMTX isolation drill ran. Both synthetic cameras finalized and indexed new recordings in 1.062 s while a partial HTTP MP4 response was held. Both existing timing-sensitive recording and index tests passed. `git diff --check` and Node syntax checks for both JavaScript files passed. There were no new untracked files to check.
+
+**Scope and follow-up.** Supports local historical browsing under SYS-1 / SYS-2 with the existing prototype authorization boundary. Formal SEC-2 / VT-8, LAN deployment and live streaming remain open. The next Windows development step can be a separate disposable two-feed browser transport experiment measuring first-frame latency and recorder/indexer isolation. On-device verification remains gated by the Raspberry Pi power supply.
 
 ### P2 Phase 2C Increment 1 local HTTP recording playback
 
@@ -478,4 +497,4 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 | 5 | Prototype the detector input separately from recording, then define the common model adapter. | Verify that the 5 fps default reaches 4–6 fps at the detection input under concurrent load. Check frame age and recording performance with a slow model. Compare primary sampling with the secondary source and test two compatible models. |
 | 6 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** Run the disposable seek, decode, and HTTP playback checks on the Raspberry Pi 5 once the power supply is available. The Windows loopback proof provides a local reference for the same fixtures.
+**Next milestone.** Define a disposable Windows transport experiment for browser-compatible live viewing using the existing synthetic feeds. Run the disposable seek, decode, and HTTP playback checks on the Raspberry Pi 5 once the power supply is available.

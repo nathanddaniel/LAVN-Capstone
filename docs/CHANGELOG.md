@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-28 — Browse authorized recording sessions and segments
+
+- **Files.** Extended `scripts/recording_http.py`, the HTML and JavaScript in `scripts/recording_http_ui/`, `tests/test_recording_http.py`, and `tests/recording_http_browser.mjs`. Updated the development handoff.
+- **Decision.** Add camera-to-session and session-to-segment navigation using the catalog for whole-camera grants and bounded approved-identity lookups for exact grants. Scope HTTP continuation cursors to the service, operation, camera, session, and configured grant. Clear obsolete playback and metadata on navigation, and handle expired sessions and temporary failures in the browser.
+- **Verification.** The 14 focused tests passed, including Chrome navigation, both pagers, playback and seeking, simulated 503 retry, and 401 reauthentication. The full Windows suite passed 193 of 196 tests in 186.410 s with three POSIX-only skips. Both MediaMTX feeds finalized and indexed new recordings in 1.062 s during a held partial HTTP response. Whitespace and JavaScript syntax checks passed.
+- **Traceability and follow-up.** Supports local historical browsing under SYS-1 / SYS-2. Formal SEC-2 / VT-8 and live-streaming verification remain open. Raspberry Pi verification is deferred until its power supply is available.
+
 ### 2026-12-28 — Deliver authorized MP4 recordings to a local browser
 
 - **Files.** Added `scripts/recording_http.py`, the assets in `scripts/recording_http_ui/`, `tests/test_recording_http.py`, and `tests/recording_http_browser.mjs`. Extended `tests/test_recording_faults.py` with an HTTP transfer isolation drill and updated the development handoff.

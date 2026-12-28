@@ -1,15 +1,16 @@
 """Loopback-only development browsing and delivery of authorized recordings."""
 
 import argparse
+from base64 import b64decode, urlsafe_b64encode
 from dataclasses import dataclass
 from getpass import GetPassWarning, getpass
-from hmac import compare_digest
+from hmac import compare_digest, digest
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
-from secrets import token_urlsafe
+from secrets import token_bytes, token_urlsafe
 from socket import SHUT_RDWR
 from threading import BoundedSemaphore, Timer
 from time import monotonic
@@ -19,6 +20,7 @@ import warnings
 import recording_catalog as catalog
 import recording_media as media
 from recording_index import SegmentId
+from recording_metadata import RecordingSession
 
 
 LOOPBACK = "127.0.0.1"
@@ -85,6 +87,21 @@ def _public_entry(item):
     }
 
 
+def _public_session(session):
+    return {"camera_id": session.camera_id, "session_id": session.session_id}
+
+
+def _page_parameters(query):
+    parameters = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+    if any(key not in ("limit", "cursor") or len(values) != 1 for key, values in parameters.items()):
+        raise _ResponseError(400, "invalid_request")
+    limit, = parameters.get("limit", [str(MAX_PAGE)])
+    cursor, = parameters.get("cursor", [None])
+    if not _DECIMAL.fullmatch(limit) or not 1 <= int(limit) <= MAX_PAGE:
+        raise _ResponseError(400, "invalid_page_limit")
+    return int(limit), cursor
+
+
 _ERRORS = {
     catalog.InvalidArgument: (400, "invalid_request"),
     catalog.InvalidCursor: (400, "invalid_cursor"),
@@ -135,6 +152,14 @@ class RecordingHTTPServer(ThreadingHTTPServer):
                                  key=lambda item: (item.session_id, item.segment_seq), reverse=True))
             for camera in self.camera_ids if camera not in self.grant.cameras
         }
+        self.restricted_sessions = {}
+        for camera, identities in self.restricted.items():
+            sessions = {}
+            for identity in identities:
+                sessions.setdefault(identity.session_id, []).append(identity)
+            self.restricted_sessions[camera] = sessions
+        self._restricted_session_ids = {camera: tuple(sessions) for camera, sessions in self.restricted_sessions.items()}
+        self._cursor_key = token_bytes(32)
         self._login_token = token
         self._session_token = token_urlsafe(32)
         self._context = object()
@@ -151,6 +176,48 @@ class RecordingHTTPServer(ThreadingHTTPServer):
         if context is self._context and operation == "read_recording" and self.grant.permits(identity):
             return media.AuthorizationDecision.ALLOW
         return media.AuthorizationDecision.DENY
+
+    def encode_cursor(self, scope, position):
+        payload = json.dumps([scope, position], separators=(",", ":")).encode("ascii")
+        tag = digest(self._cursor_key, payload, "sha256")
+        return urlsafe_b64encode(tag + payload).decode("ascii").rstrip("=")
+
+    def decode_cursor(self, scope, cursor):
+        if cursor is None:
+            return None
+        if not 1 <= len(cursor) <= 1600 or not cursor.isascii():
+            raise _ResponseError(400, "invalid_cursor")
+        try:
+            raw = b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
+            tag, payload = raw[:32], raw[32:]
+            if (urlsafe_b64encode(raw).decode("ascii").rstrip("=") != cursor
+                    or not compare_digest(tag, digest(self._cursor_key, payload, "sha256"))):
+                raise ValueError
+            saved_scope, position = json.loads(payload)
+            if saved_scope != scope:
+                raise ValueError
+        except ValueError:
+            raise _ResponseError(400, "invalid_cursor") from None
+        return position
+
+    def restricted_session_page(self, camera, limit, position):
+        """Check only approved identities, with at most one page of row lookups."""
+        groups = self.restricted_sessions[camera]
+        sessions = self._restricted_session_ids[camera]
+        group, member = position if position is not None else (0, 0)
+        items = []
+        for _ in range(MAX_PAGE):
+            if group == len(sessions) or len(items) == limit:
+                break
+            session = sessions[group]
+            identities = groups[session]
+            present = self.catalog.get_recording(identities[member]).entry is not None
+            if present:
+                items.append(catalog.SessionRef(camera, session))
+            member += 1
+            if present or member == len(identities):
+                group, member = group + 1, 0
+        return items, [group, member] if group < len(sessions) else None
 
     def process_request(self, request, client_address):
         if not self._request_slots.acquire(blocking=False):
@@ -272,29 +339,41 @@ class _Handler(BaseHTTPRequestHandler):
             raise _ResponseError(401, "authentication_required")
         return self.server._context
 
-    def _list(self, camera, query):
+    def _list(self, operation, camera, query, session_id=None):
         if camera not in self.server.camera_ids:
             raise _ResponseError(403, "access_denied")
-        parameters = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
-        if any(key not in ("limit", "cursor") or len(values) != 1 for key, values in parameters.items()):
-            raise _ResponseError(400, "invalid_request")
-        limit, = parameters.get("limit", [str(MAX_PAGE)])
-        cursor, = parameters.get("cursor", [None])
-        if not _DECIMAL.fullmatch(limit) or not 1 <= int(limit) <= MAX_PAGE:
-            raise _ResponseError(400, "invalid_page_limit")
-        limit = int(limit)
-        if camera in self.server.grant.cameras:
-            page = self.server.catalog.list_recordings(camera, page=catalog.PageRequest(limit, cursor))
-            entries, next_cursor = page.items, page.next_cursor
+        whole_camera = camera in self.server.grant.cameras
+        if session_id is not None:
+            try:
+                RecordingSession(camera, session_id)
+            except ValueError:
+                raise _ResponseError(400, "invalid_identity") from None
+            if not whole_camera and session_id not in self.server.restricted_sessions[camera]:
+                raise _ResponseError(403, "access_denied")
+        limit, cursor = _page_parameters(query)
+        scope = [operation, camera, session_id, whole_camera]
+        position = self.server.decode_cursor(scope, cursor)
+        if whole_camera:
+            options = catalog.PageRequest(limit, position)
+            if operation == "sessions":
+                page = self.server.catalog.list_sessions(camera, page=options)
+            elif operation == "segments":
+                page = self.server.catalog.list_segments(catalog.SessionRef(camera, session_id), page=options)
+            else:
+                page = self.server.catalog.list_recordings(camera, page=options)
+            entries, continuation = page.items, page.next_cursor
+        elif operation == "sessions":
+            entries, continuation = self.server.restricted_session_page(camera, limit, position)
         else:
-            allowed = self.server.restricted[camera]
-            offset = cursor if cursor is not None else "0"
-            if not _DECIMAL.fullmatch(offset) or int(offset) >= len(allowed):
-                raise _ResponseError(400, "invalid_cursor")
-            start, end = int(offset), int(offset) + limit
+            allowed = (self.server.restricted[camera] if session_id is None
+                       else self.server.restricted_sessions[camera][session_id])
+            start = position if position is not None else 0
+            end = start + limit
             entries = (self.server.catalog.get_recording(identity).entry for identity in allowed[start:end])
-            next_cursor = str(end) if end < len(allowed) else None
-        self._json(200, {"items": [_public_entry(item) for item in entries if item is not None],
+            continuation = end if end < len(allowed) else None
+        next_cursor = None if continuation is None else self.server.encode_cursor(scope, continuation)
+        serialize = _public_session if operation == "sessions" else _public_entry
+        self._json(200, {"items": [serialize(item) for item in entries if item is not None],
                          "next_cursor": next_cursor})
 
     def _deliver(self, parts, context):
@@ -347,8 +426,11 @@ class _Handler(BaseHTTPRequestHandler):
         parts = target.path.split("/")
         if target.path == "/api/cameras" and not target.query:
             self._json(200, {"cameras": self.server.camera_ids})
-        elif len(parts) == 5 and parts[1:3] == ["api", "cameras"] and parts[4] == "recordings":
-            self._list(parts[3], target.query)
+        elif len(parts) == 5 and parts[1:3] == ["api", "cameras"] and parts[4] in ("recordings", "sessions"):
+            self._list(parts[4], parts[3], target.query)
+        elif (len(parts) == 7 and parts[1:3] == ["api", "cameras"] and parts[4] == "sessions"
+              and parts[6] == "segments"):
+            self._list("segments", parts[3], target.query, session_id=parts[5])
         elif len(parts) == 6 and parts[1:3] == ["api", "media"] and not target.query:
             self._deliver(parts[3:], context)
         else:

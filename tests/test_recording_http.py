@@ -19,6 +19,7 @@ from threading import Event, Thread
 from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 import test_recording_media as fixtures
 from recording import PublishedRecording, StructuralEvidence, file_snapshot
@@ -29,6 +30,15 @@ from recording_media import OpenedRecording, RecordingChanged
 
 def media_path(identity):
     return "/api/media/" + "/".join(map(str, identity.key()))
+
+
+def sessions_path(camera):
+    return f"/api/cameras/{camera}/sessions"
+
+
+def segments_path(identity):
+    return f"{sessions_path(identity.camera_id)}/{identity.session_id}/segments"
+
 
 
 @contextmanager
@@ -165,6 +175,127 @@ class RecordingHTTPTests(unittest.TestCase):
             for identity in (self.identity, replace(self.identity, segment_seq=99)):
                 self.assertEqual(request(server, "GET", media_path(identity), auth)[0], 403)
             self.assertEqual(request(server, "GET", media_path(second), auth)[0], 200)
+
+    def test_session_routes_whole_grants_and_scoped_continuations(self):
+        next_segment = replace(self.identity, segment_seq=2)
+        other_session = replace(self.identity, session_id=fixtures.SESSION_B)
+        for identity in (next_segment, other_session, self.other, replace(self.other, session_id=fixtures.SESSION_B)):
+            self.publish(identity, self.contents)
+        first_camera = sessions_path(fixtures.CAM1)
+        first_session = segments_path(self.identity)
+        with self.server(http.DevelopmentGrant(frozenset({fixtures.CAM1, fixtures.CAM2}))) as server:
+            for route in (first_camera, first_session):
+                self.assertEqual(request(server, "GET", route)[0], 401)
+            auth = sign_in(server, self.token)
+
+            def get(route, **query):
+                return request(server, "GET", route + "?" + urlencode(query), auth)
+
+            _, _, data = get(first_camera, limit=1)
+            first = json.loads(data)
+            self.assertEqual(first["items"], [{"camera_id": fixtures.CAM1, "session_id": fixtures.SESSION_A}])
+            session_cursor = first["next_cursor"]
+            code, _, data = get(first_camera, limit=1, cursor=session_cursor)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(data), {"items": [
+                {"camera_id": fixtures.CAM1, "session_id": fixtures.SESSION_B}], "next_cursor": None})
+            _, _, data = get(first_session, limit=1)
+            segment_cursor = json.loads(data)["next_cursor"]
+            code, _, data = get(first_session, limit=1, cursor=segment_cursor)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(data)["items"][0]["identity"],
+                             {"camera_id": fixtures.CAM1, "session_id": fixtures.SESSION_A, "segment_seq": "2"})
+            for route, cursor in (
+                (sessions_path(fixtures.CAM2), session_cursor), (first_session, session_cursor),
+                (segments_path(other_session), segment_cursor), (segments_path(self.other), segment_cursor),
+                (f"/api/cameras/{fixtures.CAM1}/recordings", segment_cursor),
+                (first_camera, "!" + session_cursor),
+            ):
+                self.assertEqual(get(route, cursor=cursor)[0], 400)
+            self.assertEqual(get(first_camera, limit=21)[0], 400)
+            self.assertEqual(get(first_camera + "/invalid/segments")[0], 400)
+            self.assertEqual(get("/api/cameras/unapproved/sessions")[0], 403)
+        # A cursor from another authorization/server instance cannot be replayed,
+        # even when both instances share the same catalog object.
+        with self.server() as server:
+            auth = sign_in(server, self.token)
+            self.assertEqual(request(server, "GET", first_camera + "?" + urlencode({"cursor": session_cursor}), auth)[0],
+                             400)
+
+    def test_exact_grants_filter_existing_and_absent_sessions_and_segments(self):
+        permitted = replace(self.identity, segment_seq=1)
+        hidden_session = replace(self.identity, session_id=fixtures.SESSION_B)
+        nonexistent_session = replace(self.identity, session_id=fixtures.SESSION_A[:-1] + "a")
+        missing_grant = replace(self.identity, session_id=fixtures.SESSION_A[:-1] + "b")
+        for identity in (permitted, hidden_session, self.other):
+            self.publish(identity, self.contents)
+        grant = http.DevelopmentGrant(recordings=frozenset({self.identity, permitted, missing_grant}))
+        with (
+            self.server(grant) as server,
+            patch.object(self.fixture.reader, "list_sessions") as unfiltered_sessions,
+            patch.object(self.fixture.reader, "list_segments") as unfiltered_segments,
+        ):
+            auth = sign_in(server, self.token)
+            status, _, body = request(server, "GET", sessions_path(fixtures.CAM1), auth)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["items"], [
+                {"camera_id": fixtures.CAM1, "session_id": self.identity.session_id}])
+            self.assertNotIn(str(self.fixture.root).encode(), body)
+            self.assertNotIn(self.token.encode(), body)
+            for route in (segments_path(hidden_session), segments_path(nonexistent_session), segments_path(self.other),
+                          media_path(hidden_session), media_path(nonexistent_session),
+                          media_path(replace(self.identity, segment_seq=90))):
+                status, _, body = request(server, "GET", route, auth)
+                self.assertEqual((status, json.loads(body)), (403, {"error": "access_denied"}))
+            route = segments_path(self.identity)
+            first = json.loads(request(server, "GET", route + "?limit=1", auth)[2])
+            cursor_query = urlencode({"limit": 1, "cursor": first["next_cursor"]})
+            status, _, body = request(server, "GET", route + "?" + cursor_query, auth)
+            self.assertEqual(status, 200)
+            seen = {first["items"][0]["identity"]["segment_seq"], json.loads(body)["items"][0]["identity"]["segment_seq"]}
+            self.assertEqual(seen, {"0", "1"})
+            self.assertEqual(request(server, "GET", segments_path(missing_grant) + "?" + cursor_query, auth)[0], 400)
+            self.assertEqual(request(server, "GET", sessions_path(fixtures.CAM1) + "?" + cursor_query, auth)[0], 400)
+            status, _, body = request(server, "GET", segments_path(missing_grant), auth)
+            self.assertEqual((status, json.loads(body)), (200, {"items": [], "next_cursor": None}))
+            unfiltered_sessions.assert_not_called()
+            unfiltered_segments.assert_not_called()
+
+    def test_restricted_session_lookup_budget_resumes_within_a_session(self):
+        grants = frozenset(replace(self.identity, segment_seq=seq) for seq in range(1, 22))
+        self.publish(replace(self.identity, segment_seq=1), self.contents)
+        with self.server(http.DevelopmentGrant(recordings=grants)) as server:
+            auth = sign_in(server, self.token)
+            route = sessions_path(fixtures.CAM1)
+            with patch.object(self.fixture.reader, "get_recording", wraps=self.fixture.reader.get_recording) as lookup:
+                status, _, body = request(server, "GET", route, auth)
+                self.assertEqual(status, 200)
+                first = json.loads(body)
+                self.assertEqual(first["items"], [])
+                self.assertEqual(lookup.call_count, 20)
+                status, _, body = request(server, "GET", route + "?" + urlencode({"cursor": first["next_cursor"]}), auth)
+                self.assertEqual((status, json.loads(body)), (200, {
+                    "items": [{"camera_id": fixtures.CAM1, "session_id": fixtures.SESSION_A}], "next_cursor": None}))
+                self.assertEqual(lookup.call_count, 21)
+
+    def test_session_metadata_preserves_unknown_timing_and_validation_states(self):
+        for seq in range(1, 4):
+            self.publish(replace(self.identity, segment_seq=seq), self.contents)
+        with closing(sqlite3.connect(self.fixture.index.database_path)) as db, db:
+            for seq, state in enumerate(("missing", "invalid", "unverified"), 1):
+                db.execute("UPDATE recordings SET validation_state=?, media_start_us=NULL, media_end_us=NULL "
+                           "WHERE camera_id=? AND session_id=? AND segment_seq=?",
+                           (state, self.identity.camera_id, self.identity.session_id, seq))
+        with self.server() as server:
+            auth = sign_in(server, self.token)
+            status, _, body = request(server, "GET", segments_path(self.identity), auth)
+            self.assertEqual(status, 200)
+            items = json.loads(body)["items"]
+            self.assertEqual([item["validation"] for item in items], ["valid", "missing", "invalid", "unverified"])
+            self.assertEqual(items[0]["session_media"], {"start_us": 4_000_000, "end_us": 14_000_000})
+            self.assertTrue(all(item["session_media"] is None for item in items[1:]))
+            self.assertTrue(all(item["capture"]["start_utc_us"] is None and item["capture"]["confidence"] == "unknown"
+                                and item["published_utc_us"] == 123 for item in items))
 
     def test_full_head_ranges_and_boundary_errors(self):
         with self.server() as server:
@@ -333,7 +464,18 @@ class RecordingHTTPTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("LAVN_TEST_BROWSER") and shutil.which("node"),
                          "set LAVN_TEST_BROWSER to a Chromium executable and use Node 22+")
     def test_native_browser_play_pause_seek_and_media_authorization(self):
-        with self.server() as server, TemporaryDirectory(prefix="lavn-browser-profile-") as profile:
+        for seq in range(1, 21):
+            self.publish(replace(self.identity, segment_seq=seq), self.contents)
+        unavailable = replace(self.identity, session_id=fixtures.SESSION_B)
+        self.publish(unavailable, self.contents)
+        for suffix in range(19):
+            session_id = f"20261226T123456123456Z-{suffix:032x}"
+            self.publish(replace(self.identity, session_id=session_id), self.contents)
+        with closing(sqlite3.connect(self.fixture.index.database_path)) as db, db:
+            db.execute("UPDATE recordings SET validation_state='unverified', media_start_us=NULL, media_end_us=NULL "
+                       "WHERE camera_id=? AND session_id=? AND segment_seq=?", unavailable.key())
+        grant = http.DevelopmentGrant(frozenset({fixtures.CAM1, fixtures.CAM2}))
+        with self.server(grant) as server, TemporaryDirectory(prefix="lavn-browser-profile-") as profile:
             browser = subprocess.Popen(
                 [os.environ["LAVN_TEST_BROWSER"], "--headless=new", "--remote-debugging-port=0",
                  f"--user-data-dir={profile}", "--no-first-run", "--disable-background-networking",
@@ -350,8 +492,10 @@ class RecordingHTTPTests(unittest.TestCase):
                 port, *_ = port_file.read_text(encoding="ascii").splitlines()
                 result = subprocess.run(
                     ["node", str(Path(__file__).with_name("recording_http_browser.mjs")), port],
-                    input=json.dumps({"origin": server.origin, "route": media_path(self.identity), "token": self.token}),
-                    text=True, capture_output=True, timeout=35,
+                    input=json.dumps({"origin": server.origin, "route": media_path(self.identity), "token": self.token,
+                                      "camera": fixtures.CAM1, "emptyCamera": fixtures.CAM2,
+                                      "firstSession": fixtures.SESSION_A, "secondSession": fixtures.SESSION_B}),
+                    text=True, capture_output=True, timeout=50,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 print(result.stdout.strip())
