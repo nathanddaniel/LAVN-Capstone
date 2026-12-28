@@ -9,6 +9,14 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-27 — Recover recording offsets from independent manifest rows
+
+- **Files.** Updated `scripts/recording_metadata.py`, `scripts/recording_index.py`, their test modules, and the development documentation.
+- **Decision.** Preserve strict whole-session timing validation. Offline reconciliation uses complete canonical rows keyed by sequence, with independent media-duration agreement within 10 ms. It withholds duplicate claims and the suffix beginning at a decreasing start. It preserves exact offsets across gaps and overlaps without generating UTC. Recorder and schema interfaces remain unchanged.
+- **Physical archive regression.** On a temporary copy of the December 27 smoke archive, two reconciliation passes each found 34 valid rows. All 34 original identities, paths, durations and media offset pairs matched. Both overlap/jump patterns survived, UTC fields stayed unset, and no duplicates appeared. SHA-256 checks confirmed that all 38 original archive files were unchanged.
+- **Windows validation.** `py -B -m unittest discover -s tests -v` passed all 105 tests in 138.999 s with FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. This includes six new tests, a strengthened interrupted-recovery test, and the existing recorder and live-index fault tests. `git diff --check` passed.
+- **Traceability and follow-up.** Supports local inventory under SYS-1 / SYS-2 and the recording foundations for CLP-1 / VT-5 and STO-1 / VT-6. Retrieval work can define overlap, uncovered interval and unknown-UTC behavior. Clock calibration, Raspberry Pi verification and formal V&V remain open.
+
 ### 2026-12-26 — Correct live index provenance, status, and retries
 
 - **Files.** Updated `scripts/recording_index.py`, `scripts/live_recording_index.py`, their test modules, and the development documentation. Preserved the recorder, ingestion supervisor, queue capacity, schema version, and shutdown budget.

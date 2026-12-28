@@ -21,7 +21,7 @@ from recording_metadata import (
     ClockObservation, ClockPolicy, Confidence, ManifestSegment, PresentationMatch, ProgressSample,
     PublishedSegment, RecordingSession, RecordingTime, TerminalEvidence, TimingIssue, TimingSource,
     estimate_finalized_segment, estimate_legacy_segment, estimate_session, parse_manifest,
-    parse_manifest_prefix, parse_manifest_row, parse_progress_record, utc_microseconds,
+    parse_manifest_prefix, parse_manifest_row, parse_progress_record, recover_manifest_rows, utc_microseconds,
 )
 
 
@@ -167,6 +167,68 @@ class RecordingMetadataTests(unittest.TestCase):
             RecordingTime("verified_capture", TimingSource.PACED_PROGRESS, 100, 200)
         with self.assertRaises(ValueError):
             RecordingTime(Confidence.UNKNOWN, TimingSource.UNAVAILABLE, 100, 200, TimingIssue.INSUFFICIENT)
+
+
+class ManifestRecoveryTests(unittest.TestCase):
+    def test_recovery_keeps_exact_offsets_across_ordinary_overlaps_and_jumps(self):
+        identity = session(1)
+        for start, end, strict in (
+            ("2", "4", True),
+            ("1.950011", "3.950011", False),
+            ("0.500000", "2.500000", False),
+            ("2.340911", "4.340911", True),
+            ("2.383612", "4.383612", True),
+        ):
+            with self.subTest(start=start):
+                first = "segment-000000.mp4,0,2\n"
+                second = f"segment-000001.mp4,{start},{end}\n"
+                recovered = recover_manifest_rows(identity, first + second)
+                self.assertEqual(recovered.rows, {0: parse_manifest_row(identity, first),
+                                                  1: parse_manifest_row(identity, second)})
+                self.assertIsNone(recovered.reset_from_sequence)
+                if strict:
+                    self.assertEqual(parse_manifest(identity, first + second), tuple(recovered.rows.values()))
+                else:
+                    for parser in (parse_manifest, parse_manifest_prefix):
+                        with self.assertRaisesRegex(ValueError, "overlaps or resets"):
+                            parser(identity, first + second)
+
+    def test_malformed_missing_and_unfinished_rows_leave_other_sequences_intact(self):
+        identity = session(1)
+        text = ('segment-000000.mp4,0,2\r\n"segment-000001.mp4",8,2\n'
+                'segment-000003.mp4,bad,8\n../segment-000004.mp4,8,10\n'
+                'segment-000005.mp4,10,12\nsegment-000005.mp4,10,99')
+        recovered = recover_manifest_rows(identity, text)
+        self.assertEqual(set(recovered.rows), {0, 5})
+        self.assertEqual(recovered.rows[5].media_end_us, 12_000_000)
+        self.assertEqual(recovered.rejected_rows, 3)
+        self.assertTrue(recovered.incomplete_tail)
+        self.assertFalse(recovered.ambiguous_sequences)
+        self.assertTrue(recovered.available)
+        self.assertFalse(recover_manifest_rows(identity, None).available)
+        with self.assertRaises(ValueError):
+            recover_manifest_rows("wrong session", text)
+
+    def test_duplicate_claims_are_ambiguous_even_if_identical_or_malformed(self):
+        identity = session(1)
+        text = ('segment-000000.mp4,0,2\nsegment-000000.mp4,0,2\n'
+                'segment-000001.mp4,2,4\n"segment-000001.mp4","unterminated\n'
+                'segment-000002.mp4,4,6\nsegment-000002.mp4,4.5,6.5\n'
+                'segment-000004.mp4,8,10\n')
+        recovered = recover_manifest_rows(identity, text)
+        self.assertEqual(recovered.ambiguous_sequences, {0, 1, 2})
+        self.assertEqual(recovered.rejected_rows, 1)
+        self.assertEqual(set(recovered.rows), {4})
+
+    def test_rewind_withholds_suffix_even_after_offsets_catch_up(self):
+        identity = session(1)
+        text = ("segment-000000.mp4,0,2\nsegment-000001.mp4,2,4\n"
+                "segment-000003.mp4,0,2\nsegment-000004.mp4,6,8\n")
+        recovered = recover_manifest_rows(identity, text)
+        self.assertEqual(set(recovered.rows), {0, 1})
+        self.assertEqual(recovered.reset_from_sequence, 3)
+        with self.assertRaisesRegex(ValueError, "overlaps or resets"):
+            parse_manifest_prefix(identity, text.replace("000003", "000002").replace("000004", "000003"))
 
 
 class ActiveRecordingMetadataTests(unittest.TestCase):

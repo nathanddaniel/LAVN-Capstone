@@ -11,6 +11,7 @@ from typing import Sequence
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _SESSION_ID = re.compile(r"([0-9]{8}T[0-9]{12}Z)-[a-f0-9]{32}")
 _SEGMENT_NAME = re.compile(r"segment-([0-9]{6,18})\.mp4")
+_MANIFEST_FILENAME = re.compile(r'^(?:"(segment-[0-9]{6,18}\.mp4)"|(segment-[0-9]{6,18}\.mp4))(?:,|\r?\n)')
 _SECONDS = re.compile(r"([0-9]{1,12})(?:\.([0-9]{1,6}))?")
 _INTEGER = re.compile(r"-?[0-9]{1,18}")
 
@@ -107,6 +108,72 @@ def parse_manifest(session: RecordingSession, text: str) -> tuple[ManifestSegmen
 def parse_manifest_prefix(session: RecordingSession, text: str) -> tuple[ManifestSegment, ...]:
     """Validate complete rows in a live snapshot. Rows alone do not show publication."""
     return parse_manifest(session, text[:text.rfind("\n") + 1])
+
+
+@dataclass(frozen=True)
+class ManifestRecovery:
+    rows: dict[int, ManifestSegment]
+    available: bool = True
+    rejected_rows: int = 0
+    ambiguous_sequences: frozenset[int] = frozenset()
+    reset_from_sequence: int | None = None
+    incomplete_tail: bool = False
+
+
+def recover_manifest_rows(session: RecordingSession, text: str | None) -> ManifestRecovery:
+    """Recover independently usable rows from a bounded manifest snapshot."""
+    if not isinstance(session, RecordingSession):
+        raise ValueError("invalid manifest session")
+    if text is None:
+        return ManifestRecovery({}, available=False)
+
+    rows = {}
+    seen = set()
+    ambiguous = set()
+    rejected = 0
+    offset = 0
+    while (newline := text.find("\n", offset)) != -1:
+        line = text[offset:newline + 1]
+        offset = newline + 1
+        try:
+            row = parse_manifest_row(session, line)
+        except ValueError:
+            rejected += 1
+            # Even a malformed complete row can dispute a canonical identity.
+            claim = _MANIFEST_FILENAME.match(line)
+            if claim:
+                name = claim[1] or claim[2]
+                sequence = int(name.removeprefix("segment-").removesuffix(".mp4"))
+                if name == f"segment-{sequence:06d}.mp4":
+                    if sequence in seen:
+                        ambiguous.add(sequence)
+                    seen.add(sequence)
+            continue
+
+        if row.sequence in seen:
+            ambiguous.add(row.sequence)
+        else:
+            rows[row.sequence] = row
+            seen.add(row.sequence)
+
+    for sequence in ambiguous:
+        rows.pop(sequence, None)
+
+    # Starts must be nondecreasing in segment order. Ends can cross the next
+    # start without implying a rewind. Once a rewind is observed, offsets in
+    # the suffix cannot be placed in the original coordinates from CSV alone.
+    reset_from = None
+    previous_start = 0
+    for sequence in sorted(rows):
+        start = rows[sequence].media_start_us
+        if start < previous_start:
+            reset_from = sequence
+            break
+        previous_start = start
+    if reset_from is not None:
+        rows = {sequence: row for sequence, row in rows.items() if sequence < reset_from}
+    return ManifestRecovery(rows, rejected_rows=rejected, ambiguous_sequences=frozenset(ambiguous),
+                            reset_from_sequence=reset_from, incomplete_tail=offset < len(text))
 
 
 @dataclass(frozen=True)

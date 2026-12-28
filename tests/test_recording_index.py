@@ -225,8 +225,11 @@ class RecordingIndexTests(ArchiveFixture):
 
     def test_interrupted_insert_is_rolled_back_and_reconciliation_resumes(self):
         first, second = self.identity(), self.identity(camera=1)
-        self.make_file(first)
-        self.make_file(second)
+        for identity in (first, second):
+            self.make_file(identity)
+            session = self.root / identity.camera_id / ".staging" / SESSION
+            session.mkdir(parents=True)
+            (session / "completed.csv").write_bytes(b"segment-000000.mp4,5,7\n")
         upsert = recording_index._upsert
 
         def interrupt(connection, record):
@@ -241,6 +244,25 @@ class RecordingIndexTests(ArchiveFixture):
         self.assertIsNone(reopened.get_recording(*second.key()))
         self.assertEqual(self.index.reconcile().valid, 2)
         self.assertEqual(len(reopened.list_recordings()), 2)
+        self.assertEqual(reopened.get_recording(*second.key()).media_start_us, 5_000_000)
+
+    def test_rewind_and_oversized_manifests_do_not_supply_unsafe_offsets(self):
+        for seq in range(3):
+            self.make_file(self.identity(seq=seq))
+        session = self.root / CAMERAS[0] / ".staging" / SESSION
+        session.mkdir(parents=True)
+        (session / "completed.csv").write_bytes(
+            b"segment-000000.mp4,0,2\nsegment-000001.mp4,2,4\nsegment-000002.mp4,1,3\n"
+        )
+        other_session = self.root / CAMERAS[1] / ".staging" / SESSION
+        other_session.mkdir(parents=True)
+        (other_session / "completed.csv").write_bytes(b"segment-000000.mp4,5,7\n" * 32)
+        self.make_file(self.identity(camera=1))
+        with patch.object(recording_index, "MANIFEST_LIMIT", 100):
+            self.assertEqual(self.index.reconcile().valid, 4)
+        self.assertEqual(self.get(self.identity(seq=1)).media_start_us, DURATION)
+        self.assertIsNone(self.get(self.identity(seq=2)).media_start_us)
+        self.assertIsNone(self.get(self.identity(camera=1)).media_start_us)
 
     def test_process_exit_during_transaction_leaves_an_orphan_for_rebuild(self):
         identity = self.identity()
@@ -457,6 +479,40 @@ class RecordingIndexProbeTests(ArchiveFixture):
         self.assertEqual(self.get(valid).timing, UNKNOWN_TIME)
         self.assertEqual(self.get(damaged).validation_state, ValidationState.INVALID)
         self.assertEqual(broken.read_bytes(), contents[:-16])
+
+    @unittest.skipUnless(FFMPEG and FFPROBE, "FFmpeg and FFprobe are required for generated MP4s")
+    def test_fresh_index_recovers_independent_offsets_from_real_mp4s(self):
+        source = self.root / self.identity().relative_path
+        subprocess.run(
+            [FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=5:d=2",
+             "-c:v", "libx264", str(source)],
+            check=True, capture_output=True, timeout=15,
+        )
+        for seq in range(1, 9):
+            shutil.copyfile(source, self.root / self.identity(seq=seq).relative_path)
+        session = self.root / CAMERAS[0] / ".staging" / SESSION
+        session.mkdir(parents=True)
+        (session / "completed.csv").write_bytes(
+            b"segment-000000.mp4,0,2\nsegment-000001.mp4,1.950011,3.950011\n"
+            b"segment-000002.mp4,4.290922,6.290922\nsegment-000004.mp4,\xff,6\n"
+            b"segment-000005.mp4,6.674534,8.674534\nsegment-000006.mp4,8.674534,9.674534\n"
+            b"segment-000007.mp4,9.674534,11.674534\nsegment-000007.mp4,9.8,11.8\n"
+            b"segment-000008.mp4,11.674534,13.674534"
+        )
+        self.assertEqual(self.index.list_recordings(), [])
+        self.assertEqual(self.index.reconcile().valid, 9)
+        records = self.index.list_recordings()
+        self.assertEqual([record.segment_id for record in records], [self.identity(seq=i) for i in range(9)])
+        self.assertTrue(all(record.media_duration_us == DURATION for record in records))
+        self.assertEqual(
+            [(record.media_start_us, record.media_end_us) for record in records],
+            [(0, 2_000_000), (1_950_011, 3_950_011), (4_290_922, 6_290_922), (None, None), (None, None),
+             (6_674_534, 8_674_534), (None, None), (None, None), (None, None)],
+        )
+        self.assertTrue(all(record.timing == UNKNOWN_TIME and record.file.published_utc_us is None
+                            for record in records))
+        self.assertEqual(self.index.reconcile().valid, 9)
+        self.assertEqual(self.index.list_recordings(), records)
 
     @unittest.skipUnless(FFMPEG and FFPROBE, "FFmpeg and FFprobe are required for generated MP4s")
     def test_real_same_size_and_duration_replacement_resets_provenance(self):

@@ -18,7 +18,7 @@ from recording import (
 )
 from recording_metadata import (
     Confidence, RecordingSession, RecordingTime, SegmentMetadata, TimingIssue,
-    TimingSource, parse_manifest_prefix, parse_manifest_row,
+    TimingSource, parse_manifest_row, recover_manifest_rows,
 )
 
 
@@ -550,23 +550,22 @@ class RecordingIndex:
     def _manifest(self, identity, cache):
         key = identity.camera_id, identity.session_id
         if key not in cache:
+            session = RecordingSession(*key)
             relative = f"{identity.camera_id}/.staging/{identity.session_id}/completed.csv"
             try:
                 path, info = self._safe_file(relative)
                 if info.st_size > MANIFEST_LIMIT:
                     raise ValueError("manifest exceeds inspection limit")
-                with path.open("r", encoding="ascii") as stream:
+                with path.open("r", encoding="ascii", errors="replace", newline="\n") as stream:
                     contents = stream.read(MANIFEST_LIMIT + 1)
                 if len(contents) > MANIFEST_LIMIT:
                     raise ValueError("manifest exceeds inspection limit")
                 self._verify_snapshot(relative, file_snapshot(info))
-                cache.clear()
-                cache[key] = parse_manifest_prefix(RecordingSession(*key), contents)
             except (OSError, ValueError):
-                cache.clear()
-                cache[key] = ()
-        rows = cache[key]
-        return rows[identity.segment_seq] if identity.segment_seq < len(rows) else None
+                contents = None
+            cache.clear()
+            cache[key] = recover_manifest_rows(session, contents)
+        return cache[key].rows.get(identity.segment_seq)
 
     def _candidate(self, identity, manifest_cache, *, skip_unchanged):
         try:
@@ -584,7 +583,7 @@ class RecordingIndex:
                 ).fetchone():
                     return None, expected
         state, duration = self._probe(path, info.st_size)
-        row = self._manifest(identity, manifest_cache) if duration is not None else None
+        row = self._manifest(identity, manifest_cache) if state is ValidationState.VALID and duration is not None else None
         start, end = _supported_offsets(row, duration)
         return RecordingRecord(
             identity, FileInfo(identity.relative_path, "h264" if duration is not None else None, info.st_size),
