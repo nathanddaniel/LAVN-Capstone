@@ -114,6 +114,9 @@ try {
   await send("Network.setCacheDisabled", { cacheDisabled: true });
   await send("Page.navigate", { url: origin + "/" });
   await until(() => evaluate("Boolean(document.querySelector('#video'))"), "playback page loaded");
+  // Let the page finish its initial unauthenticated discovery and player
+  // reset before starting our independent unauthorized media request.
+  await until(() => shows("#status", "Sign in with the local development token."), "initial sign-in state settled");
   await evaluate(`document.querySelector('#video').src = ${JSON.stringify(route)}; true`);
   await until(() => responses.includes(401), "unauthorized native media request returned 401");
   await evaluate(`

@@ -9,6 +9,14 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-28 — Measure synthetic concurrent live viewing over loopback WHEP
+
+- **Files.** Added the disposable page and DevTools bridge in `experiments/live_loopback/` and its opt-in Windows harness in `tests/test_live_loopback.py`. Synchronized the existing historical browser test with its initial sign-in reset and updated the development handoff.
+- **Decision.** Use installed MediaMTX to deliver existing compressed H.264 paths to a browser over ICE/TCP while retaining independent RTSP/TCP recorder readers. Test startup and recovery using rendered frame callbacks and changed source markers. Verify server bindings and browser sockets separately.
+- **Feasibility.** Partial pass. The last startup series met the five-second target in all ten warm trials, with a 0.896 s median and a 3.183 s maximum. Each camera added 31 validated indexed files in both timed recording windows. The isolated recovery retest reached new browser frames in 1.673 s and 1.607 s with no unaffected recorder restart. Chromium auxiliary non-loopback UDP sockets failed the strict listener audit. The relay, viewer, and negotiated media stayed on loopback TCP.
+- **Regression.** The final Windows suite passed 194 of 200 tests in 185.368 s with six declared skips. The historical Chrome test passed after the initial sign-in reset was awaited. JavaScript syntax and whitespace checks passed. Compare low-latency HLS with the same listener audit and startup threshold before selecting a delivery transport for deployment.
+- **Traceability.** Synthetic SYS-5 / VT-9 startup and NET-3 / VT-2 recovery use the blueprint thresholds. NET-1 evidence covers the fixture's resolution and cadence. Sustained packet loss, physical cameras, Raspberry Pi capacity, and formal verification remain open.
+
 ### 2026-12-28 — Browse authorized recording sessions and segments
 
 - **Files.** Extended `scripts/recording_http.py`, the HTML and JavaScript in `scripts/recording_http_ui/`, `tests/test_recording_http.py`, and `tests/recording_http_browser.mjs`. Updated the development handoff.

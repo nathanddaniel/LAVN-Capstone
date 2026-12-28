@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LAVN synthetic live transport experiment</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.45 system-ui, sans-serif; background: #141a20; color: #ebf0f4; }
+  main { max-width: 80rem; margin: 2rem auto; padding: 0 1rem; }
+  .feeds { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(25rem, 100%), 1fr)); gap: 1rem; }
+  section { background: #212b35; padding: 1rem; border-radius: .45rem; }
+  h2, p { margin: 0 0 .6rem; }
+  video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #080a0c; }
+</style>
+<script defer src="/config.js"></script>
+<script defer src="/viewer.js"></script>
+<main>
+  <h1>Synthetic live feeds</h1>
+  <div class="feeds">
+    <section id="camera-1">
+      <h2>Camera 1</h2><p role="status">Connecting</p><video muted autoplay playsinline aria-label="Camera 1"></video>
+    </section>
+    <section id="camera-2">
+      <h2>Camera 2</h2><p role="status">Connecting</p><video muted autoplay playsinline aria-label="Camera 2"></video>
+    </section>
+  </div>
+</main>
+</html>

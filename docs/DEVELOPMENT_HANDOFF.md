@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P2 Phase 2C Increment 2 adds authorized camera, session, and segment navigation to the local recording browser. The Phase 2B retrieval path and Phase 2C.1 range delivery passed the Windows development gate. Raspberry Pi verification is deferred until the power supply is available, expected in approximately 1.5 weeks as reported on December 28, 2026. Deployment and formal verification remain open.
+**Status.** P2 Phase 2C Increment 3A demonstrated two synthetic H.264 live feeds over Windows loopback WHEP while the recorders and SQLite index ran. This is a partial pass because Chromium opened auxiliary UDP sockets outside loopback. The authorized historical recording browser remains the implemented playback path. Raspberry Pi verification is deferred until the power supply is available. Deployment, production live authorization, and formal verification remain open.
 
 **Evidence:** Current behavior is based on the tracked source and tests. The live trial evidence comes from the reported run and ingestion logs. Offline findings come from the subsequent read-only FFprobe and FFmpeg inspection. Earlier VLC, probe, and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -53,6 +53,71 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and playback, LAN deployment, live streaming, seven-day retention, capture-UTC calibration, audio, inference, events, the dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P2 Phase 2C Increment 3A concurrent live transport feasibility
+
+**Experiment.** The isolated page in `experiments/live_loopback/` presents two synthetic cameras. The Windows test harness uses one FFmpeg RTSP publisher per camera and one MediaMTX relay on loopback. The production recorder workers consume the two relay paths over RTSP/TCP and the existing live writer indexes the finalized MP4s. The browser reads the same published streams over WebRTC/WHEP. There are no extra upstream source subscriptions and no transport transcoder. The historical browser and its authorization boundary are separate.
+
+**Transport choice.** MediaMTX WHEP provides a native Chromium WebRTC receiver using compressed H.264. This avoids HLS segment buffering and a JavaScript HLS playback dependency for these tests. HLS remains a fallback experiment if a target browser or FFmpeg encoder configuration cannot negotiate a viable H.264 profile. The chosen TCP ICE transport keeps every relay listener on explicit IPv4 loopback and removes UDP listeners from this experiment. TCP head-of-line effects under loss and LAN or Raspberry Pi resource use still need measurement. WebRTC handles decode and rendering in the browser. An application watchdog and independently bounded WHEP retries recover when a source or peer stops supplying frames. [MediaMTX WebRTC compatibility](https://mediamtx.org/docs/read/webrtc), [MediaMTX configuration](https://mediamtx.org/docs/references/configuration-file).
+
+**Input and measurements.** Each publisher uses paced `testsrc2` at 1920 × 1080 and 20 fps, H.264 constrained baseline, YUV 4:2:0, no B-frames, one-second fixed GOP, x264 ultrafast/zerolatency, two encoder threads, and 2 Mbit/s target and maximum bitrate with a 2 Mbit VBV buffer. Colored source markers distinguish the two inputs and are changed when a publisher is restored. The browser uses `requestVideoFrameCallback` as compositor-bound frame evidence and checks the marker pixels on the rendered video. Startup is measured from the page navigation time origin. Source start and announcement times are measured on the same Windows host. These measurements describe viewer startup and synthetic recovery. They provide no calibrated capture-to-display measurement. [Browser frame callback](https://developer.mozilla.org/en-US/docs/Web/API/HTMLVideoElement/requestVideoFrameCallback).
+
+**Network boundary.** The experiment binds its HTTP viewer, RTSP relay, WHEP HTTP and ICE/TCP, and Chromium debugging to loopback. The relay disables UDP ICE, HLS, RTMP, SRT, MoQ, and administrative listeners. The browser uses an empty ICE server list, advertises only loopback TCP candidates, and rejects other candidates in the relay answer. Windows `netstat` verifies actual endpoint ownership. MediaMTX logs separately verify the negotiated TCP candidate pairs at both ends. Chromium still opens auxiliary non-loopback UDP sockets once WebRTC starts, despite the disposable profile's IP-handling settings. The strict browser socket check fails on this build. Local relay bindings and selected TCP pairs do not establish the absence of browser UDP activity. A subsequent live prototype should authorize the camera grant before creating a media session, bind follow-up operations to the same authenticated context, and keep direct relay access out of the client boundary.
+
+**Reproduction.** Put FFmpeg, FFprobe, MediaMTX, and Node on PATH, set `LAVN_TEST_BROWSER` to the installed Chromium executable, and opt in with `LAVN_RUN_LIVE=1`. Run `py -B -m unittest discover -s tests -p test_live_loopback.py -v`. All publishers, recorders, archives, configuration, and browser profiles in this experiment are disposable. The existing regression suite skips the long transport experiment without opt-in.
+
+**Runtime.** Windows development host with an AMD Ryzen 5 7520U, eight logical CPUs, Python 3.12, FFmpeg/FFprobe 9.1, MediaMTX 1.23.0, Chrome 159.0.8154.113, and Node 24.22.0. The recorder test harness used two-second MP4 segmentation to make publication and recovery observable in bounded windows. Production recorder and catalog code were reused.
+
+**Warm startup.** The publishers and recorder workers were running before every navigation. Each trial negotiated two new peers. Time from viewer navigation to the first compositor-bound frame, in milliseconds:
+
+| Trial | Camera 1 | Camera 2 | Both |
+| --- | ---: | ---: | ---: |
+| 1 | 3,183 | 3,000 | 3,183 |
+| 2 | 1,536 | 1,503 | 1,536 |
+| 3 | 884 | 868 | 884 |
+| 4 | 859 | 809 | 859 |
+| 5 | 798 | 848 | 848 |
+| 6 | 850 | 900 | 900 |
+| 7 | 912 | 929 | 929 |
+| 8 | 827 | 877 | 877 |
+| 9 | 863 | 896 | 896 |
+| 10 | 896 | 879 | 896 |
+| Min / median / max | 798 / 873.5 / 3,183 | 809 / 887.5 / 3,000 | 848 / 896 / 3,183 |
+
+All ten met the strict five-second synthetic SYS-5 / VT-9 startup target. Both preceding runs also met it in all ten attempts. One stopped at the strict browser-socket check. The next completed the sustained windows but failed the callback cadence assertion before recovery. The current sampler records compositor-presented frames separately and reads marker pixels on the first frame of a peer and once per second thereafter.
+
+**Cold startup.** Each trial started a fresh relay and opened the viewer before launching either publisher. Online announcement times are relative to publisher launch. The other viewer columns are relative to the navigation time origin. All values are milliseconds.
+
+| Trial | Relay ready | Publisher launch | Cameras online 1 / 2 | First frames 1 / 2 / both |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 281 | 1,809 | 185 / 265 | 3,564 / 3,481 / 3,564 |
+| 2 | 282 | 1,484 | 95 / 117 | 2,056 / 2,156 / 2,156 |
+| 3 | 266 | 1,662 | 93 / 120 | 2,238 / 2,321 / 2,321 |
+
+**Sustained recorder and indexer isolation.** The recording-only and concurrent-view windows each added 31 structurally valid indexed MP4s per camera. Browser presentation counters measured 19.95 and 19.99 fps over 60.03 s. JavaScript callback rates were 17.32 and 17.49/s, so callback invocation count alone would have understated presentation cadence. Both probed MP4s were constrained-baseline H.264, 1920 × 1080, 20/1 fps, and had no B-frames. Stream bitrate was 2.052 and 2.046 Mbit/s in the probed files. Strict FFmpeg decode passed for both clips. Neither recorder restarted during the viewing window or ten viewer open/close trials. Authorized historical range requests returned 206 while the live viewer was running and one historical handle was held open.
+
+**Windows resource samples.** CPU is expressed as a percentage of one logical CPU. Working sets are summed process snapshots and can include shared pages. The recorder group includes the supervisor and its worker processes. CPU estimates exclude child processes that retired between samples. A per-process breakdown is printed by the test.
+
+| Window | Relay CPU / MiB / handles | Recorder group CPU / MiB / handles | Chrome CPU / MiB / handles | Measured aggregate CPU / MiB / handles |
+| --- | --- | --- | --- | --- |
+| Recording only, 61.44 s including sample overhead | 2.4% / 37.6 / 184 | 3.9% / 93.0 / 972 | 3.7% / 425.0 / 4,295 | 54.9% / 704.5 / 6,234 |
+| Ten connection cycles, 13.94 s | 30.0% / 47.2 / 256 | 5.0% / 93.5 / 972 | 46.2% / 840.9 / 4,772 | 144.7% / 1,130.5 / 6,783 |
+| Concurrent live and recording, 61.05 s including sample overhead | 4.0% / 56.1 / 258 | 4.1% / 93.6 / 988 | 15.0% / 698.4 / 4,612 | 65.2% / 997.1 / 6,641 |
+
+Each sample counted 15 processes across those groups and both source publishers, including eight Chrome processes. The two synthetic publishers used 20.7% and 21.4% of one CPU during the concurrent window. All 20 WHEP sessions created by the ten warm trials closed. Chrome's working set rose after the repeated connects and fell during the subsequent sustained window. These snapshots characterize this Windows run and do not establish a long-run memory bound.
+
+**Independent recovery.** An earlier sequence started the camera 2 outage as soon as the camera 1 browser recovered and observed another camera 1 recorder launch during the new outage. The independent retest starts each outage with both cameras indexed and waits for two valid indexed clips in one newly recovered recorder session before interrupting the other feed. Both unaffected recorders kept their original launch counts during their respective drills. The browser recognized a changed source color after restoration. Source-online, first-frame, and recorder-ready times are relative to launching the replacement publisher.
+
+| Interrupted feed | Outage detected | Source down | Source online | First new frame | Two valid indexed clips | Peer frames during outage and playback recovery | Max sampled peer frame age |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Camera 1 | 1,573 ms | 3,668 ms | 105 ms | 1,673 ms | 8,906 ms | 105 | 65 ms |
+| Camera 2 | 1,542 ms | 3,610 ms | 142 ms | 1,607 ms | 8,803 ms | 104 | 85 ms |
+
+Both browser recoveries met the 30-second feasibility target. The independent retest observed four negotiated loopback TCP pairs, closure of all 12 created WHEP sessions including retries, and exit of all six tracked root processes. The browser UDP socket finding remains unresolved. This is synthetic SYS-5 / VT-9 and NET-3 / VT-2 evidence. NET-1 fixture resolution and cadence were measured, with sustained packet loss and physical-camera verification still open.
+
+**Regression note.** The first complete Windows run reported 193 passes, six skips, and one failure. The existing historical Chrome test did not await the page's initial sign-in state before starting its unauthorized media probe. The expected 401 observation timed out. The test now waits for the sign-in state before starting that probe, using its original 401 assertion and production HTTP authorization path.
+
+**Final regression and disposition.** The Windows rerun of `py -B -m unittest discover -s tests -v` passed 194 of 200 tests in 185.368 s, with three POSIX-only skips and three opt-in live cases skipped. The historical Chrome and two-feed recorder isolation tests passed. The opt-in measurement run passed the cold-start and configuration cases. Its socket audit failed, and its overlapping recovery case was followed by the successful separated recovery retest described above. JavaScript syntax and tracked and untracked whitespace checks passed. LV-1 through LV-7, LV-9 and LV-10 were demonstrated in the scoped Windows experiments. LV-8 failed the strict socket boundary. Overall verdict is **PARTIAL PASS**.
 
 ### P2 Phase 2C Increment 2 session-aware recording browser
 
@@ -490,11 +555,11 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | Verify authorized seek, decode, and loopback playback on Raspberry Pi OS after power is restored. | Run the same disposable fixtures on the target volume. Confirm seekable `fd:`, exact decode hashes, HTTP ranges, and recording/index publication under concurrent local playback. |
+| 1 | Check a disposable MediaMTX low-latency HLS alternative on Windows. | Verify listener bindings before the timed runs, then apply the same two-feed rendered-frame, five-second startup, and recorder/indexer isolation checks. |
 | 2 | Validate clock evidence and unknown-time policy for capture-UTC retrieval. | Verify live RTSP packet association across reordered video and reconnects before enabling capture-UTC queries. |
 | 3 | Deploy on the Raspberry Pi 5 and verify physical recovery. | Check camera profiles, ONVIF discovery, 1080p feasibility, and POSIX SIGTERM cleanup. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 4 | Implement retention and storage-capacity management. | Measure camera bitrate and usable Pi storage. Bound or mitigate recording-budget overshoot before verifying STO-1 / VT-6, and check that retention preserves intended recordings. |
 | 5 | Prototype the detector input separately from recording, then define the common model adapter. | Verify that the 5 fps default reaches 4–6 fps at the detection input under concurrent load. Check frame age and recording performance with a slow model. Compare primary sampling with the secondary source and test two compatible models. |
 | 6 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** Define a disposable Windows transport experiment for browser-compatible live viewing using the existing synthetic feeds. Run the disposable seek, decode, and HTTP playback checks on the Raspberry Pi 5 once the power supply is available.
+**Next milestone.** Compare low-latency HLS with the WHEP evidence using the same disposable sources and listener audit. Raspberry Pi seek, decode, playback, and live transport verification remain gated by power availability.
