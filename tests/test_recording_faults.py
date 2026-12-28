@@ -9,6 +9,7 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+from secrets import token_urlsafe
 import select
 import shutil
 import signal
@@ -31,8 +32,11 @@ import recording
 from recording_catalog import CatalogBusy, QueryBudgetExceeded, RecordingCatalog
 from recording_decoder import verify_decoded_target
 from recording_index import RecordingIndex, ValidationState
+import recording_http
+from recording_http import DevelopmentGrant, _Handler
 from recording_media import AuthorizationDecision, RecordingMediaAccess, SeekDomain, SeekRequest, plan_seek
 from recording_packet_seek import resolve_packet_seek
+from test_recording_http import media_path, request, running_server, sign_in
 
 
 LOOPBACK = "127.0.0.1"
@@ -539,6 +543,66 @@ class RecordingFaultTests(unittest.TestCase):
             return decode
 
         self.check_media_isolation(operation, "target decodes")
+
+    def test_http_delivery_does_not_block_either_camera_or_indexer(self):
+        names = ("camera-1", "camera-2")
+        self.start_service("http-media", indexing=True)
+        self.wait_for(lambda: self.log(self.service_log).count("fixture SQLite registration") >= 2,
+                      "initial index commits")
+        catalog = RecordingCatalog(self.archive, camera_ids=names)
+
+        def inventory():
+            try:
+                return {name: {entry.identity for entry in catalog.list_recordings(name).items
+                               if entry.validation is ValidationState.VALID} for name in names}
+            except CatalogBusy:
+                return {}
+
+        initial = {}
+
+        def ready_inventory():
+            initial.update(inventory())
+            return all(initial.get(name) for name in names)
+
+        self.wait_for(ready_inventory, "an indexed recording from each camera")
+        selected = min(initial[names[0]], key=lambda identity: (identity.session_id, identity.segment_seq))
+        ready, release = Event(), Event()
+        original_write = _Handler._write
+
+        def pause(handler, data):
+            original_write(handler, data)
+            if not ready.is_set():
+                ready.set()
+                release.wait(9)
+
+        token = token_urlsafe(32)
+        grant = DevelopmentGrant(recordings=frozenset({selected}))
+        with running_server(catalog, grant, token) as server, ThreadPoolExecutor(max_workers=1) as pool:
+            auth = sign_in(server, token)
+            with patch.object(_Handler, "_write", pause), patch.object(recording_http, "CHUNK_BYTES", 4096):
+                delivery = pool.submit(request, server, "GET", media_path(selected), auth, timeout=12)
+                try:
+                    self.assertTrue(ready.wait(3))
+                    started = monotonic()
+                    before = inventory()
+                    self.assertTrue(all(before.get(name) for name in names))
+
+                    def published():
+                        current = inventory()
+                        return all(current.get(name, set()) - before[name] for name in names)
+
+                    self.wait_for(published, "both cameras to finalize and index during the HTTP response", timeout=8)
+                    elapsed = monotonic() - started
+                    self.assertFalse(delivery.done())
+                    self.assertEqual(self.launches(), dict.fromkeys(names, 1))
+                finally:
+                    release.set()
+                status, headers, body = delivery.result(6)
+                self.assertEqual((status, headers["Content-Type"], body[4:8]), (200, "video/mp4", b"ftyp"))
+                self.assertEqual(int(headers["Content-Length"]), len(body))
+                self.assertGreater(len(body), 4096)
+        self.stop_service(signal.SIGTERM)
+        print(f"Both loopback cameras finalized and indexed in {elapsed:.3f} s during a held HTTP MP4 response")
 
     def check_media_isolation(self, operation, label):
         names = ("camera-1", "camera-2")

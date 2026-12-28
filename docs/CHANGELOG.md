@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-28 — Deliver authorized MP4 recordings to a local browser
+
+- **Files.** Added `scripts/recording_http.py`, the assets in `scripts/recording_http_ui/`, `tests/test_recording_http.py`, and `tests/recording_http_browser.mjs`. Extended `tests/test_recording_faults.py` with an HTTP transfer isolation drill and updated the development handoff.
+- **Decision.** Bind HTTP to loopback, exchange a development token for a local browser session, and enforce trusted camera and recording grants before discovery or media access. Reuse the read-only catalog and authorized handles for native MP4 browsing and bounded single-range delivery.
+- **Verification.** Windows passed 189 of 192 tests in 185.164 s with three POSIX-only skips. The two previously timing-sensitive tests passed. Chrome played, paused, sought and resumed a generated H.264 recording, with 401 before authorization and 206 after. Twenty range transfers took 0.265 s with 213 process handles before and after. Both loopback cameras published and indexed in 1.375 s during a partial HTTP response. Tracked and new-file whitespace checks passed.
+- **Traceability and follow-up.** Supports Windows development evidence for SYS-1 / SYS-2 and synthetic SYS-3 / VT-1 isolation. Formal SEC-2 / VT-8, production authentication, and deployment remain open. Raspberry Pi verification is deferred until its power supply is available.
+
 ### 2026-12-28 — Verify exact decoded targets through authorized recording handles
 
 - **Files.** Added `scripts/recording_decoder.py`, `scripts/_recording_media_process.py`, and `tests/test_recording_decoder.py`. Updated `scripts/recording_packet_seek.py` to bind issued evidence to its originating open and share the bounded child runner. Extended `tests/test_recording_faults.py` with decoder isolation and updated the development handoff.

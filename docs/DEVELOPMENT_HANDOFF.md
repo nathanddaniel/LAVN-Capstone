@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P2 Phase 2B Increment 3C verifies a decoded target timestamp and frame hash using an authorized finalized recording and its resolved keyframe. Raspberry Pi 5 descriptor compatibility, sustained performance, and formal verification remain open.
+**Status.** P2 Phase 2C Increment 1 adds loopback-only HTTP delivery and native browser playback of a selected authorized finalized recording. The Phase 2B catalog, managed-handle access, packet mapping, and exact target decode passed the Windows development gate. Raspberry Pi verification is deferred until the power supply is available, expected in approximately 1.5 weeks as reported on December 28, 2026. Deployment and formal verification remain open.
 
 **Evidence:** Current behavior is based on the tracked source and tests. The live trial evidence comes from the reported run and ingestion logs. Offline findings come from the subsequent read-only FFprobe and FFmpeg inspection. Earlier VLC, probe, and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -28,6 +28,7 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 | [scripts/recording_media.py](../scripts/recording_media.py), [scripts/_recording_media_windows.py](../scripts/_recording_media_windows.py) | Authorized, handle-relative MP4 opening and segment-local seek planning. The native Windows helper opens and verifies children relative to the parent handle. |
 | [scripts/recording_packet_seek.py](../scripts/recording_packet_seek.py) | Bounded FFprobe inspection over an authorized file descriptor and exact packet timestamp and keyframe resolution. |
 | [scripts/recording_decoder.py](../scripts/recording_decoder.py), [scripts/_recording_media_process.py](../scripts/_recording_media_process.py) | Verify a decoded target PTS and SHA-256 frame hash. Share bounded child-process handling between FFprobe and FFmpeg. |
+| [scripts/recording_http.py](../scripts/recording_http.py), [scripts/recording_http_ui/](../scripts/recording_http_ui/) | Loopback development HTTP browsing and single-file byte-range delivery with a native browser player. |
 | [scripts/live_recording_index.py](../scripts/live_recording_index.py) | Background service for bounded publication notifications, prioritized live registration, startup recovery, and bounded shutdown. |
 | [tests/test_ingest_cameras.py](../tests/test_ingest_cameras.py) | Standard-library unit tests for SYS-3 / NET-3 worker behavior, using mocks and synthetic inputs without physical cameras or credentials. |
 | [tests/test_recording.py](../tests/test_recording.py) | Configuration, publication, capacity, and worker tests plus optional FFmpeg tests for playable segments, graceful finalization, and truncated-file rejection. |
@@ -38,6 +39,7 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 | [tests/test_recording_media.py](../tests/test_recording_media.py) | Disposable media-access and seek fixtures, generated H.264 replacement verification, and native filesystem safety tests. |
 | [tests/test_recording_packet_seek.py](../tests/test_recording_packet_seek.py) | Deterministic timing and error cases, generated H.264 packet and anchor checks, and disposable handle and subprocess tests. |
 | [tests/test_recording_decoder.py](../tests/test_recording_decoder.py) | Exact decoded target checks against continuous decode, including stream-copy segments, and subprocess and ownership regressions. |
+| [tests/test_recording_http.py](../tests/test_recording_http.py), [tests/recording_http_browser.mjs](../tests/recording_http_browser.mjs) | Disposable HTTP security, range, ownership, and optional Chromium DevTools playback tests. |
 | [README.md](../README.md), [.env.example](../.env.example), [.gitignore](../.gitignore), [requirements.txt](../requirements.txt) | Run instructions, tests and traceability; variable-name template with no camera credentials; exclusions for the private environment file, virtual environment, caches and recordings; dependency pin range `python-dotenv>=1.0,<2`. |
 
 **Camera-local recovery.** FFmpeg reports progress about every 0.5 s and Python polls every 0.25 s. The watchdog allows 10 s for initial progress and 4 s without progress after startup. A child launch failure, child exit, progress reader startup or pipe failure, or watchdog timeout retries only the affected camera. Retry delays are 1, 2, 4, then 5 s, with a reset to 1 s after an attempt with at least 10 s of advancing video. Healthy workers report advancing frame counts every 30 s.
@@ -48,9 +50,38 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 
 **Storage limits.** Recording is opt-in and requires an existing absolute local root outside the repository, a finite byte budget, and a free-space floor. Half the configured byte budget is reserved per camera. The guard counts staged and finalized data and checks directory availability and shared volume free space before launch and about once per second during capture. A camera pauses until service restart when it reaches its allocation, observes the shared floor, or receives a recognized filesystem-full or quota error. Raw FFmpeg diagnostics stay out of logs. Recoverable directory and permission failures keep the existing camera-local backoff. A shared volume problem can affect both cameras. Polling and finalization can overshoot these thresholds, so budget headroom and keep the recording root on a private, unsynced volume. See [configuration](../README.md#enable-local-recording).
 
-**Deferred capabilities.** Capture-UTC queries, production playback, seven-day retention and pruning, audio, inference, events, the dashboard, and a Pi service unit remain open.
+**Deferred capabilities.** Production authentication and playback, LAN deployment, live streaming, seven-day retention, capture-UTC calibration, audio, inference, events, the dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P2 Phase 2C Increment 1 local HTTP recording playback
+
+**Run locally.** Start against an existing disposable archive on Windows. Open `http://127.0.0.1:8765/` in a current H.264-capable browser, enter the same local development token, and select a camera and recording. Use the video controls to play, pause, resume, and seek to a later position. The page separately labels publication UTC and unknown capture UTC.
+
+```powershell
+py -B scripts/recording_http.py --root 'C:\path\to\disposable-archive' --camera LAVN-Camera-01
+```
+
+Supply a randomly generated token of 32–128 URL-safe characters at the hidden prompt. Repeat `--camera` for a whole-camera grant or use `--recording CAMERA SESSION SEQ` to authorize exact recordings. Stop the local service with Ctrl+C. The archive and configured grants are operator inputs; requests supply canonical identity components only.
+
+**Access boundary.** Python's standard-library HTTP adapter binds to IPv4 loopback only. The exact Host and Origin are checked, cross-origin browser fetch metadata is rejected even for another loopback port, and the service emits no CORS permission. Sign-in exchanges the operator token for a process-scoped random `HttpOnly`, `SameSite=Strict` cookie scoped to `/api/`. The cookie is valid for that service lifetime. The server creates the trusted authorization context and applies the same grant to discovery and playback. The service is intended for one trusted local development operator. The HTTP cookie has host-level scope rather than port-level isolation, so use a dedicated browser profile if other loopback services are in use. Production identity, account lifecycle, TLS, rate limiting by identity, and the formal SEC-2 / VT-8 deployment checks remain open. [MDN cookie scope](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie), [MDN fetch metadata](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Fetch-Site).
+
+| Route | Response |
+| --- | --- |
+| `GET /`, `GET /playback.js` | Same-origin sign-in and playback assets without private recording data. |
+| `POST /api/session` | Authenticating bearer header and exact Origin, with no request body. Success issues the session cookie. |
+| `GET /api/cameras` | Camera identities authorized by the host configuration. |
+| `GET /api/cameras/{camera}/recordings?limit=20&cursor=...` | Up to 20 entries and an optional next cursor. Camera-wide grants use catalog keyset pages. Exact grants page through the approved identities and look up only those records. Entries include canonical identity, validation, duration, session offsets, capture confidence and provenance, and separate publication UTC. Sequence is encoded as a decimal string to preserve the full identity range in JavaScript. |
+| `GET /api/media/{camera}/{session}/{sequence}` | Original MP4 bytes. HTTP 200 for a complete response or 206 for an accepted single range. |
+| `HEAD /api/media/{camera}/{session}/{sequence}` | The full GET headers with no body. Range is ignored on HEAD. |
+
+**Delivery and limits.** Each delivery uses `RecordingMediaAccess.open_recording` and borrows the verified handle. The SQLite transaction closes before transmission. The adapter streams the original file in 64 KiB chunks with a full response or one closed, open-ended, or suffix range. Malformed ranges return 400. Multiple ranges, unsupported units, and unsatisfiable ranges return 416 with the complete length only after authorization. The adapter supplies no range validators and answers `If-Range` with the complete representation. Native browser seeking stays within the selected MP4 and is independent of the exact packet and decoder verification paths. Access errors use sanitized JSON codes, and a busy catalog or exhausted media slot returns 503. The server permits eight HTTP workers, with a three-second socket idle limit and a 20-second request deadline. Media access retains its two-open limit, so parallel browser ranges may receive 503. It verifies the file snapshot before sending each chunk and on borrowed-handle exit. If evidence changes once headers are committed, the response terminates. A check cannot recall bytes already sent and metadata checks do not prove byte immutability. The request deadline governs socket I/O and does not preempt native filesystem calls. [RFC 9110 range semantics](https://www.rfc-editor.org/rfc/rfc9110.html#name-range-requests).
+
+**Focused verification.** `py -B -m unittest discover -s tests -p test_recording_http.py -v` passed all ten checks in 6.418 s on Windows using FFmpeg 9.1, Chrome 159.0.8154.113, and Node 24 for DevTools automation. The browser used a disposable ten-second trailing-`moov` H.264 recording. It paused at about 0.29 s, sought to seven seconds, and resumed past 7.31 s. DevTools observed two native range requests and media statuses 401 before sign-in and 206 after sign-in. Twenty 32-byte loopback ranges took 0.219 s, with 208 process handles before and after. The held-transfer test acquired an exclusive SQLite lock while a media response was active. The slow-client test used a shortened 0.8 s deadline and a 12 MiB fixture and verified media-slot release for timeout and disconnect. A separate worker-cap test filled all eight request slots and verified deadline cleanup for incomplete headers. To include the browser regression, set `LAVN_TEST_BROWSER` to the installed Chromium executable and make Node 22 or newer available. Neither is an HTTP service dependency.
+
+**Recorder and indexer isolation.** `py -B -m unittest discover -s tests -p test_recording_faults.py -k http_delivery -v` passed in 7.072 s on Windows using MediaMTX 1.23.0. The server sent the first 4 KiB of an older recording and held the remaining body during observation. Both synthetic cameras finalized and indexed new files in 1.063 s, within the test's eight-second wait, and neither recorder restarted. The HTTP response completed with its original byte count after release. This supports synthetic SYS-3 / VT-1 isolation. The test used loopback addresses and disposable recordings.
+
+**Complete Windows regression.** `py -B -m unittest discover -s tests -v` ran 192 tests in 185.164 s with 189 passing, three POSIX-only skips, and zero failures. Chrome playback and HTTP isolation ran in the full suite. Both cameras finalized and indexed new recordings in 1.375 s during the partial-response hold. Twenty range transfers took 0.265 s with 213 process handles before and after. Both existing timing-sensitive tests that had failed on the initial Increment 3C run passed here. Their original assertions were retained. The focused development runs exposed Windows socket deadline and overload-response edge cases that were corrected before the final suite. Tracked and new-file whitespace checks passed.
 
 ### P2 Phase 2B Increment 3C managed-handle decoder verification
 
@@ -361,7 +392,7 @@ The tests used locally configured IP addresses and Tapo Camera Accounts. The cur
 | NET-3 / VT-2 | Re-establish a lost stream within 30 s | **Partially demonstrated on Windows:** both physical cameras recovered automatically. Manual power restoration to the streaming log took 24.669 s and 23.774 s. Power removal to the unavailable log took 6.967 s and 5.889 s, exceeding the separate 5 s loss-report target in both runs. The loss-report acceptance definition, RTSP reachability timing, and Pi 5 behavior remain open. |
 | SYS-4, DET-3 / VT-4; DET-1 / VT-3 | Selectable models through a common adapter; default-model benchmark. Table 4 summarizes ≥90% true positives; Table 1 includes a ±5% expression. | **Deferred:** implement/test default and alternative models without engine changes; confirm benchmark acceptance interpretation before formal sign-off. §4 specifies 100 pre-labeled clips. |
 | CLP-1 / VT-5; STO-1 / VT-6 | 2 ± 1-minute event clips including pre-roll; seven-day rolling retention within stated tolerance | **Foundational recording demonstrated:** live MP4 publication and offline adjacent-segment assembly succeeded. Event clips, pre-roll and rolling retention remain deferred. The observed budget overshoot must be addressed or bounded before STO-1 / VT-6 verification. |
-| SYS-1, SYS-2, SEC-2 / VT-8 | On-prem processing/storage, no video sent to internet-hosted services, authenticated dashboard | **Local output and file access implemented:** the recorder and SQLite index use the local recording volume, and an injected host policy gates media opening. Deployment egress and dashboard authentication remain untested. |
+| SYS-1, SYS-2, SEC-2 / VT-8 | On-prem processing/storage, no video sent to internet-hosted services, authenticated dashboard | **Loopback playback demonstrated:** a development token and server-owned grant gate access to generated recordings on Windows. Deployment egress and production dashboard authentication remain untested. |
 | SYS-5 / VT-9; SYS-6 / VT-7; SYS-7 / VAL-1 | Live dashboard feeds within 5 s; event notification within 30 s of confirmation; setup within 5 min and integrated residential workflow | **Deferred:** the associated end-to-end capabilities are not implemented. |
 
 ## 6. Current Repository State
@@ -392,6 +423,8 @@ LAVN/
     recording_media.py
     recording_packet_seek.py
     recording_decoder.py
+    recording_http.py
+    recording_http_ui/
     _recording_media_process.py
     _recording_media_windows.py
   tests/
@@ -406,6 +439,8 @@ LAVN/
     test_recording_media.py
     test_recording_packet_seek.py
     test_recording_decoder.py
+    test_recording_http.py
+    recording_http_browser.mjs
 ```
 
 The local `.env`, `.venv/`, and Python caches are ignored; `recordings/` is also excluded by policy. Provide the existing private camera settings separately on the Pi, not through Git. Install FFmpeg and FFprobe on PATH (on Raspberry Pi OS: `sudo apt install ffmpeg`). With the target virtual environment activated:
@@ -436,11 +471,11 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | Verify the authorized seek and decode path on Raspberry Pi OS and the target volume. | Confirm seekable `fd:` input in the installed FFprobe and FFmpeg, compare target hashes against continuous decoding, and measure CPU, memory, and publication latency during two-feed loopback capture. |
+| 1 | Verify authorized seek, decode, and loopback playback on Raspberry Pi OS after power is restored. | Run the same disposable fixtures on the target volume. Confirm seekable `fd:`, exact decode hashes, HTTP ranges, and recording/index publication under concurrent local playback. |
 | 2 | Validate clock evidence and unknown-time policy for capture-UTC retrieval. | Verify live RTSP packet association across reordered video and reconnects before enabling capture-UTC queries. |
 | 3 | Deploy on the Raspberry Pi 5 and verify physical recovery. | Check camera profiles, ONVIF discovery, 1080p feasibility, and POSIX SIGTERM cleanup. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 4 | Implement retention and storage-capacity management. | Measure camera bitrate and usable Pi storage. Bound or mitigate recording-budget overshoot before verifying STO-1 / VT-6, and check that retention preserves intended recordings. |
 | 5 | Prototype the detector input separately from recording, then define the common model adapter. | Verify that the 5 fps default reaches 4–6 fps at the detection input under concurrent load. Check frame age and recording performance with a slow model. Compare primary sampling with the secondary source and test two compatible models. |
 | 6 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** Run the disposable Increment 3C fixtures on the Raspberry Pi 5 with its intended FFmpeg build and recording volume. Pi 5 recovery and sustained operation remain deployment verification priorities. NET-2 stays open until a detection sampler can be tested.
+**Next milestone.** Run the disposable seek, decode, and HTTP playback checks on the Raspberry Pi 5 once the power supply is available. The Windows loopback proof provides a local reference for the same fixtures.
