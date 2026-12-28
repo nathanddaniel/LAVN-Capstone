@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-28 — Resolve packet timestamps and preceding keyframes on authorized recordings
+
+- **Files.** Added `scripts/recording_packet_seek.py` and `tests/test_recording_packet_seek.py`. Extended `scripts/recording_media.py` with an exclusive, position-restoring borrow and per-open seek-plan binding. Expanded `tests/test_recording_faults.py` to repeatedly inspect an older recording while both loopback cameras publish and index. Updated the development handoff.
+- **Decision.** Feed the authorized descriptor to FFprobe with the seekable `fd:` protocol and bound probe input, output, sample count, and execution. Select the containing presentation interval and the greatest preceding keyframe PTS that also precedes the target in decode order. Reject unsupported edits, ambiguous intervals, uncovered requests, and changed file metadata.
+- **Verification.** The full Windows run passed 167 of 169 tests in 158.338 s with two POSIX-only skips. Generated fixtures covered zero and nonzero origins, B-frame reordering, variable timing, both metadata layouts, and matching decode hashes from candidate anchors. Sixteen inspections took 0.704 s with 183 process handles before and after. Both loopback cameras published and indexed new MP4s in 1.844 s during 41 inspections. Ubuntu WSL passed 31 checks with five FFmpeg-dependent skips. Tracked and new-file whitespace checks passed.
+- **Traceability and follow-up.** Supports local media access under SYS-1 / SYS-2 and synthetic isolation under SYS-3 / VT-1. The recorder, catalog APIs, index writer, and SQLite v2 schema are unchanged. Next verify one decoder path using the managed descriptor, including support on Raspberry Pi OS.
+
 ### 2026-12-28 — Authorize local recording access and plan segment-relative seeks
 
 - **Files.** Added `scripts/recording_media.py`, `scripts/_recording_media_windows.py`, and `tests/test_recording_media.py`. Extended `scripts/recording_catalog.py` with a private snapshot lookup and `tests/test_recording_faults.py` with a held-media isolation drill. Updated the development handoff.

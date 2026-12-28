@@ -1,13 +1,13 @@
 """Authorized access to a selected finalized recording and local seek planning."""
 
-from contextlib import ExitStack
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
 import errno
 from enum import Enum
 import logging
 import os
 import stat
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from typing import BinaryIO, Callable, Literal
 import weakref
 
@@ -22,6 +22,7 @@ from recording_metadata import RecordingTime
 
 MAX_OPEN_RECORDINGS = 2
 _MAX_POSITION = 2**63 - 1
+_VERIFIED_MEDIA = object()
 _log = logging.getLogger(__name__)
 
 
@@ -101,6 +102,10 @@ class MediaHandleClosed(MediaAccessError):
     """The recording handle is closed."""
 
 
+class MediaHandleBusy(MediaAccessError):
+    """The recording handle is already borrowed."""
+
+
 class MediaInternalError(MediaAccessError):
     """An internal media access operation failed."""
 
@@ -161,9 +166,14 @@ def _close_and_release(stream, release):
 class OpenedRecording:
     """Own a specific read-only handle. Use a context manager or call close."""
 
-    def __init__(self, descriptor: MediaDescriptor, stream: BinaryIO, release: Callable[[], None]):
+    def __init__(self, descriptor: MediaDescriptor, stream: BinaryIO, release: Callable[[], None],
+                 snapshot: tuple[int, ...], *, _verified: object):
+        if _verified is not _VERIFIED_MEDIA:
+            raise MediaOpenUnavailable("a managed recording must come from the media access service")
         self._descriptor = descriptor
         self._stream = stream
+        self._snapshot = snapshot
+        self._borrow_lock = Lock()
         self._close = weakref.finalize(self, _close_and_release, stream, release)
 
     @property
@@ -178,9 +188,36 @@ class OpenedRecording:
             raise MediaHandleClosed(MediaHandleClosed.__doc__)
         return self._stream
 
+    def _check_open_snapshot(self):
+        try:
+            actual = _checked_file(os.fstat(self._stream.fileno()), self._snapshot[0])
+        except UnsafeMediaLocation:
+            raise RecordingChanged(RecordingChanged.__doc__) from None
+        if actual != self._snapshot:
+            raise RecordingChanged(RecordingChanged.__doc__)
+
+    @contextmanager
+    def _borrow_media(self):
+        """Give one internal operation exclusive use of the stream cursor."""
+        if not self._borrow_lock.acquire(blocking=False):
+            raise MediaHandleBusy(MediaHandleBusy.__doc__)
+        try:
+            stream = self._media_stream()
+            self._check_open_snapshot()
+            position = stream.tell()
+            try:
+                stream.seek(0)
+                yield stream, self._snapshot[2]
+            finally:
+                stream.seek(position)
+                self._check_open_snapshot()
+        finally:
+            self._borrow_lock.release()
+
     def close(self) -> None:
         try:
-            self._close()
+            with self._borrow_lock:
+                self._close()
         except OSError:
             raise MediaOpenUnavailable("recording handle cleanup failed") from None
 
@@ -214,6 +251,7 @@ class SeekPlan:
     local_position_us: int
     duration_us: int
     session_media: MediaInterval | None
+    _descriptor: MediaDescriptor | None = field(default=None, repr=False, compare=False, kw_only=True)
 
 
 def plan_seek(descriptor: MediaDescriptor, request: SeekRequest) -> SeekPlan:
@@ -241,7 +279,8 @@ def plan_seek(descriptor: MediaDescriptor, request: SeekRequest) -> SeekPlan:
             raise SeekPositionUnrepresentable(SeekPositionUnrepresentable.__doc__)
     elif local >= duration:
         raise SeekOutOfRange(SeekOutOfRange.__doc__)
-    return SeekPlan(descriptor.identity, request.domain, request.position_us, local, duration, media)
+    return SeekPlan(descriptor.identity, request.domain, request.position_us, local, duration, media,
+                    _descriptor=descriptor)
 
 
 _CATALOG_ERRORS = {
@@ -401,7 +440,9 @@ class RecordingMediaAccess:
             with ExitStack() as held:
                 fd = _open_anchored(directories, path.name, held)
                 try:
-                    stream = os.fdopen(fd, "rb")
+                    # The child and parent share a kernel offset. Avoid a Python
+                    # read buffer that could survive the child's seek operations.
+                    stream = os.fdopen(fd, "rb", buffering=0)
                 except BaseException:
                     os.close(fd)
                     raise
@@ -422,7 +463,7 @@ class RecordingMediaAccess:
                     raise RecordingChanged(RecordingChanged.__doc__)
             descriptor = MediaDescriptor(identity, entry.media, entry.duration_us, entry.validation,
                                          entry.capture, entry.published_utc_us)
-            handle = OpenedRecording(descriptor, stream, self._slots.release)
+            handle = OpenedRecording(descriptor, stream, self._slots.release, opened, _verified=_VERIFIED_MEDIA)
             transferred = True
             return handle
         except CatalogError as error:

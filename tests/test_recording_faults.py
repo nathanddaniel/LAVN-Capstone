@@ -30,7 +30,8 @@ from live_recording_index import LiveRecordingIndex
 import recording
 from recording_catalog import CatalogBusy, QueryBudgetExceeded, RecordingCatalog
 from recording_index import RecordingIndex, ValidationState
-from recording_media import AuthorizationDecision, RecordingMediaAccess
+from recording_media import AuthorizationDecision, RecordingMediaAccess, SeekDomain, SeekRequest, plan_seek
+from recording_packet_seek import resolve_packet_seek
 
 
 LOOPBACK = "127.0.0.1"
@@ -517,7 +518,7 @@ class RecordingFaultTests(unittest.TestCase):
         self.stop_service(signal.SIGTERM)
         print(f"Catalog held an open read snapshot for {elapsed:.3f} s while both loopback cameras published")
 
-    def test_held_media_reader_does_not_block_either_camera_or_indexer(self):
+    def test_packet_inspection_does_not_block_either_camera_or_indexer(self):
         names = ("camera-1", "camera-2")
         self.start_service("held-media", indexing=True)
         self.wait_for(lambda: self.log(self.service_log).count("fixture SQLite registration") >= 2,
@@ -540,16 +541,37 @@ class RecordingFaultTests(unittest.TestCase):
         self.wait_for(initial_records, "a valid indexed recording from each camera")
         access = RecordingMediaAccess(catalog, authorize=lambda *_: AuthorizationDecision.ALLOW)
         selected = min(before[names[0]], key=lambda identity: (identity.session_id, identity.segment_seq))
-        with access.open_recording(selected, object()) as opened:
+        inspecting, stop = Event(), Event()
+        samples = []
+
+        def inspect(opened):
+            plan = plan_seek(opened.descriptor, SeekRequest(SeekDomain.SEGMENT_RELATIVE, 0))
+            while not stop.is_set():
+                samples.append(resolve_packet_seek(opened, plan, ffprobe=FFPROBE))
+                inspecting.set()
+
+        with access.open_recording(selected, object()) as opened, ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(inspect, opened)
             started = monotonic()
-            self.wait_for(lambda: all(valid_identities(name) - before[name] for name in names),
-                          "both cameras to finalize and index while the media handle is held", timeout=8)
+            try:
+                self.wait_for(lambda: inspecting.is_set() or task.done(), "the first packet inspection", timeout=6)
+                if task.done():
+                    task.result()
+                self.wait_for(initial_records, "a fresh index baseline during inspection", timeout=3)
+                self.wait_for(lambda: task.done() or all(valid_identities(name) - before[name] for name in names),
+                              "both cameras to finalize and index during packet inspection", timeout=8)
+                self.assertFalse(task.done())
+            finally:
+                stop.set()
+                task.result(timeout=6)
             elapsed = monotonic() - started
             self.assertEqual(self.launches(), dict.fromkeys(names, 1))
             self.assertEqual(opened._media_stream().read(8)[4:8], b"ftyp")
+            self.assertGreaterEqual(len(samples), 2)
+            self.assertTrue(all(sample.identity == selected for sample in samples))
         self.stop_service(signal.SIGTERM)
         print(f"Both loopback cameras finalized and indexed new segments in {elapsed:.3f} s "
-              "with an older media handle still open")
+              f"during {len(samples)} packet inspections of an older MP4")
 
 
 if __name__ == "__main__":
