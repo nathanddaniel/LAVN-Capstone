@@ -74,12 +74,12 @@ class RelayConnection(socketserver.BaseRequestHandler):
             pass
 
 
-def run_test_service(root, first_port, second_port, budget, indexing=False):
+def run_test_service(root, first_port, second_port, budget, indexing=False, *, rtsp_userinfo=""):
     """Run the real supervisor with injected loopback cameras and a test control pipe."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     recording.SEGMENT_SECONDS = 2
     store = recording.RecordingStore(recording.RecordingConfig(root, budget, 1), FFPROBE)
-    cameras = [Camera(f"camera-{index}", f"rtsp://{LOOPBACK}:{port}/camera-{index}")
+    cameras = [Camera(f"camera-{index}", f"rtsp://{rtsp_userinfo}{LOOPBACK}:{port}/camera-{index}")
                for index, port in enumerate((first_port, second_port), start=1)]
     children = {}
     popen = subprocess.Popen
@@ -201,8 +201,8 @@ class RecordingFaultTests(unittest.TestCase):
         except OSError:
             return False
 
-    def spawn(self, command, filename, *, control=False):
-        options = {}
+    def spawn(self, command, filename, *, control=False, env=None):
+        options = {"env": env}
         if control and os.name == "nt":
             startup = subprocess.STARTUPINFO()
             startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW

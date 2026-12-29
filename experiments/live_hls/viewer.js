@@ -1,7 +1,6 @@
 "use strict";
 
 performance.setResourceTimingBufferSize(4096);
-const names = ["camera-1", "camera-2"];
 let players = 0;
 
 function marker(context, video) {
@@ -14,7 +13,7 @@ function marker(context, video) {
   return "unknown";
 }
 
-function channel(name) {
+function channel(name, source, onDenied) {
   const section = document.getElementById(name);
   const video = section.querySelector("video");
   const label = section.querySelector("p");
@@ -71,12 +70,16 @@ function channel(name) {
     const player = new Hls({
       lowLatencyMode: true, liveSyncDuration: 1.5, liveMaxLatencyDuration: 4,
       maxLiveSyncPlaybackRate: 1.05, maxBufferLength: 3, backBufferLength: 0,
+      ...(onDenied ? { enableWorker: false } : {}),
     });
     const current = { player, callback: null, presented: null, markerAt: -Infinity };
     players += 1;
     attempt = current;
     player.on(Hls.Events.ERROR, (_, error) => {
-      if (error.fatal) retry(current);
+      if (attempt !== current) return;
+      if (onDenied && [401, 403].includes(error.response?.code)) {
+        onDenied(error.response.code);
+      } else if (error.fatal) retry(current);
     });
     function frame(now, metadata) {
       if (attempt !== current) return;
@@ -99,7 +102,7 @@ function channel(name) {
       current.callback = video.requestVideoFrameCallback(frame);
     }
     current.callback = video.requestVideoFrameCallback(frame);
-    player.loadSource(`${window.experimentOrigin}/${name}/index.m3u8`);
+    player.loadSource(source(name));
     player.attachMedia(video);
     arm(current, 7000);
   }
@@ -114,18 +117,24 @@ function channel(name) {
   } };
 }
 
-const feeds = Object.fromEntries(names.map((name) => [name, channel(name)]));
-window.liveTrial = {
-  sample() {
-    return { timeOrigin: performance.timeOrigin, now: performance.now(),
-      feeds: Object.fromEntries(names.map((name) => [name, feeds[name].state])) };
-  },
-  runtime() {
-    return { version: window.Hls?.version ?? null, supported: window.Hls?.isSupported() ?? false, players,
-      native: document.querySelector("video").canPlayType("application/vnd.apple.mpegurl") };
-  },
-  async stop() {
-    for (const feed of Object.values(feeds)) feed.stop();
-  },
-};
-window.addEventListener("pagehide", () => window.liveTrial.stop());
+function startLiveTrial(names, source, onDenied) {
+  const feeds = Object.fromEntries(names.map((name) => [name, channel(name, source, onDenied)]));
+  window.liveTrial = {
+    sample() {
+      return { timeOrigin: performance.timeOrigin, now: performance.now(),
+        feeds: Object.fromEntries(names.map((name) => [name, feeds[name].state])) };
+    },
+    runtime() {
+      return { version: window.Hls?.version ?? null, supported: window.Hls?.isSupported() ?? false, players,
+        native: document.querySelector("video")?.canPlayType("application/vnd.apple.mpegurl") ?? "" };
+    },
+    async stop() {
+      for (const feed of Object.values(feeds)) feed.stop();
+    },
+  };
+}
+
+if (window.experimentOrigin) {
+  startLiveTrial(["camera-1", "camera-2"], (name) => `${window.experimentOrigin}/${name}/index.m3u8`);
+}
+window.addEventListener("pagehide", () => window.liveTrial?.stop());

@@ -150,6 +150,9 @@ class HLSViewerHandler(whep.ViewerHandler):
 class MarkedPublishers:
     """Same encoder settings, with a pre-encode host-clock barcode."""
 
+    def publisher_url(self, name):
+        return f"rtsp://127.0.0.1:{self.rtsp_port}/{name}"
+
     def start_publisher(self, name, restored=False):
         color = (whep.RESTORED if restored else whep.ORIGINAL)[name]
         color = "lime" if color == "green" else color
@@ -166,7 +169,7 @@ class MarkedPublishers:
              "-an", "-c:v", "libx264", "-threads", "2", "-preset", "ultrafast", "-tune", "zerolatency",
              "-profile:v", "baseline", "-pix_fmt", "yuv420p", "-bf", "0", "-g", "20", "-keyint_min", "20",
              "-sc_threshold", "0", "-b:v", "2M", "-maxrate", "2M", "-bufsize", "2M",
-             "-f", "rtsp", "-rtsp_transport", "tcp", f"rtsp://127.0.0.1:{self.rtsp_port}/{name}"],
+             "-f", "rtsp", "-rtsp_transport", "tcp", self.publisher_url(name)],
             f"{name}-publisher-{'restored' if restored else 'initial'}.log",
         )
 

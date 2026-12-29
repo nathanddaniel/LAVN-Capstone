@@ -9,6 +9,14 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-28 — Authorize camera-scoped low-latency HLS over loopback
+
+- **Files.** Added `scripts/live_hls.py`, `experiments/authorized_live/`, and focused live HTTP and Windows browser integration tests. Extended `scripts/recording_http.py` and reused the existing HLS player and synthetic fixture helpers. Synchronized the historical HTTP handle-count test with worker cleanup and updated the handoff.
+- **Decision.** Gate every live HLS request on the local development session and an explicit whole-camera grant. Protect the MediaMTX relay with disposable path-scoped credentials and substitute camera-scoped references for relay sessions. Limit upstream time, response size, and concurrency so historical playback retains worker and recording-handle capacity.
+- **Verification.** LA-1 through LA-12 passed for the synthetic Windows fixture. Five live HTTP and 14 historical HTTP tests passed. Both authorized live integration tests and the final direct-relay and exact-recording smoke test passed. The full Windows regression passed 201 of 213 tests in 213.901 s with 12 declared skips. All six legacy comparison tests passed. The unchanged WHEP LV-8 test reproduced its six non-loopback Chromium UDP sockets. JavaScript syntax and whitespace checks passed.
+- **Feasibility.** All 14 authenticated starts met the five-second SYS-5 threshold, including three starts following idle muxer shutdown. The two feeds averaged 20.04 and 20.08 presented fps over 61.39 s while 31 and 32 valid MP4s were indexed. The NET-3 synthetic recovery times were 1.678 s and 1.800 s, with an uninterrupted peer and passing loopback socket snapshots.
+- **Follow-up.** WHEP LV-8, production relay and credential isolation, formal SEC-2 and target hardware verification remain open. The next increment is a process-isolation check with disposable streams.
+
 ### 2026-12-28 — Isolate Chromium socket activity and compare low-latency HLS
 
 - **Files.** Added the disposable page in `experiments/live_hls/` and comparison harness in `tests/test_live_transport_comparison.py`. Updated the development handoff.

@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P2 Phase 2C Increment 3A.1 demonstrated two synthetic H.264 feeds over low-latency HLS while the Windows recorders, SQLite index, and authorized historical HTTP playback remained available. Low-latency HLS is the preferred provisional live transport for the tested browser. The earlier WHEP experiment failed the strict socket audit because Chromium opened wildcard UDP sockets during peer use. Deployment, production live authorization, and formal verification remain open. Raspberry Pi verification is deferred until the power supply is available.
+**Status.** P2 Phase 2C Increment 3B implements same-origin, camera-scoped low-latency HLS for the local development session. The disposable Windows fixture uses two synthetic H.264 sources, two independent recorders, the SQLite index, and the authorized historical HTTP service. The WHEP wildcard UDP finding remains open. Production identity, deployment isolation, formal verification, and Raspberry Pi testing remain pending.
 
 **Evidence:** Current behavior is based on the tracked source and tests. The live trial evidence comes from the reported run and ingestion logs. Offline findings come from the subsequent read-only FFprobe and FFmpeg inspection. Earlier VLC, probe, and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -29,6 +29,7 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 | [scripts/recording_packet_seek.py](../scripts/recording_packet_seek.py) | Bounded FFprobe inspection over an authorized file descriptor and exact packet timestamp and keyframe resolution. |
 | [scripts/recording_decoder.py](../scripts/recording_decoder.py), [scripts/_recording_media_process.py](../scripts/_recording_media_process.py) | Verify a decoded target PTS and SHA-256 frame hash. Share bounded child-process handling between FFprobe and FFmpeg. |
 | [scripts/recording_http.py](../scripts/recording_http.py), [scripts/recording_http_ui/](../scripts/recording_http_ui/) | Loopback development HTTP session and segment browsing, and single-file byte-range delivery with a native browser player. |
+| [scripts/live_hls.py](../scripts/live_hls.py), [experiments/authorized_live/](../experiments/authorized_live/) | Optional same-origin live delivery, restricted MediaMTX fixture configuration, and a signed-in experimental browser viewer. |
 | [scripts/live_recording_index.py](../scripts/live_recording_index.py) | Background service for bounded publication notifications, prioritized live registration, startup recovery, and bounded shutdown. |
 | [tests/test_ingest_cameras.py](../tests/test_ingest_cameras.py) | Standard-library unit tests for SYS-3 / NET-3 worker behavior, using mocks and synthetic inputs without physical cameras or credentials. |
 | [tests/test_recording.py](../tests/test_recording.py) | Configuration, publication, capacity, and worker tests plus optional FFmpeg tests for playable segments, graceful finalization, and truncated-file rejection. |
@@ -41,6 +42,7 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 | [tests/test_recording_decoder.py](../tests/test_recording_decoder.py) | Exact decoded target checks against continuous decode, including stream-copy segments, and subprocess and ownership regressions. |
 | [tests/test_recording_http.py](../tests/test_recording_http.py), [tests/recording_http_browser.mjs](../tests/recording_http_browser.mjs) | Disposable HTTP security, range, ownership, and optional Chromium DevTools playback tests. |
 | [experiments/live_loopback/](../experiments/live_loopback/), [experiments/live_hls/](../experiments/live_hls/), [tests/test_live_transport_comparison.py](../tests/test_live_transport_comparison.py) | Disposable synthetic live viewers and opt-in Windows measurements for WHEP and low-latency HLS, including the strict socket boundary. |
+| [tests/test_live_hls_http.py](../tests/test_live_hls_http.py), [tests/test_authorized_live_integration.py](../tests/test_authorized_live_integration.py) | Deterministic authorized live HTTP boundary tests and opt-in MediaMTX and Chromium verification using a disposable recording archive. |
 | [README.md](../README.md), [.env.example](../.env.example), [.gitignore](../.gitignore), [requirements.txt](../requirements.txt) | Run instructions, tests and traceability; variable-name template with no camera credentials; exclusions for the private environment file, virtual environment, caches and recordings; dependency pin range `python-dotenv>=1.0,<2`. |
 
 **Camera-local recovery.** FFmpeg reports progress about every 0.5 s and Python polls every 0.25 s. The watchdog allows 10 s for initial progress and 4 s without progress after startup. A child launch failure, child exit, progress reader startup or pipe failure, or watchdog timeout retries only the affected camera. Retry delays are 1, 2, 4, then 5 s, with a reset to 1 s after an attempt with at least 10 s of advancing video. Healthy workers report advancing frame counts every 30 s.
@@ -51,9 +53,79 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 
 **Storage limits.** Recording is opt-in and requires an existing absolute local root outside the repository, a finite byte budget, and a free-space floor. Half the configured byte budget is reserved per camera. The guard counts staged and finalized data and checks directory availability and shared volume free space before launch and about once per second during capture. A camera pauses until service restart when it reaches its allocation, observes the shared floor, or receives a recognized filesystem-full or quota error. Raw FFmpeg diagnostics stay out of logs. Recoverable directory and permission failures keep the existing camera-local backoff. A shared volume problem can affect both cameras. Polling and finalization can overshoot these thresholds, so budget headroom and keep the recording root on a private, unsynced volume. See [configuration](../README.md#enable-local-recording).
 
-**Deferred capabilities.** Production authentication and playback, LAN deployment, live streaming, seven-day retention, capture-UTC calibration, audio, inference, events, the dashboard, and formal system verification remain open.
+**Deferred capabilities.** Production authentication and live and historical deployment, LAN access, seven-day retention, capture-UTC calibration, audio, inference, events, the integrated dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P2 Phase 2C Increment 3B authorized low-latency HLS
+
+**Authorization policy.** An explicitly provided `LiveHLS` configuration enables the isolated viewer at `/live`. The existing recording CLI remains historical-only. The browser signs in at `POST /api/session` and uses its existing process-scoped development cookie. `GET /api/live` lists only configured live cameras covered by whole-camera grants. Each media request rechecks the trusted session and grant before opening a relay connection. A missing or invalid session returns 401 and a missing grant returns 403 regardless of whether the source is online. Exact-recording grants retain their historical scope. The viewer clears its players on 401 or 403, releases them on navigation, and renders only the authorized list. It uses the installed MediaMTX hls.js 1.7.5 asset verified by SHA-256. Only the live page adds `blob:` to its CSP media sources for MSE. hls.js runs without a blob worker on that page.
+
+**Route and relay.** `GET /api/live/{camera}/{resource}` supports `index.m3u8`, `video1_stream.m3u8`, the observed 12-hex-prefix `video1_init.mp4`, `video1_part<N>.mp4`, and `video1_seg<N>.mp4` objects. Playlist URI lines and MAP, PART, and PRELOAD-HINT attributes must use the expected relative names. `gap.mp4` is a local 404 placeholder for the relay's declared gaps. Media HEAD returns 405 and media Range returns 400 after authorization. Success returns the original playlist or video media type with `Cache-Control: no-store`. The media playlist accepts bounded `_HLS_msn`, `_HLS_part` with a sequence, and `_HLS_skip=YES|v2`. Unexpected syntax, headers, and redirect responses cannot change the upstream destination.
+
+MediaMTX 1.23.0 uses separate disposable publisher, recorder, and HTTP delivery accounts limited to the fixture paths. RTSP/TCP and HLS listen on IPv4 loopback, and other relay listeners are disabled. Internal read permissions span RTSP and HLS for the listed paths, so keep both reader credentials server-side. The relay's media session UUID is itself an upstream credential. To keep it out of the browser, LAVN sends the installed runtime's fixed cookie-free master bootstrap request and substitutes a random, camera-scoped reference in every exported playlist. LAVN resolves that reference only after authorization. Browser cookies, browser authorization headers, upstream cookies, and challenges stay on their respective sides. This design retains MediaMTX's installed session mechanism and avoids following its bootstrap redirect or relying on CORS. Same-host privileged inspection, fixture RTSP arguments, and production separation of the relay and service remain outside the proof.
+
+**Resource bounds.** Four simultaneous live requests are allowed across the service, with at most two per camera and a 503 response on saturation. This leaves four of the service's eight workers outside admitted live transfers. Live delivery borrows neither of the two historical file slots and uses no SQLite transaction. Relay connection and request writes have a 0.5 s socket limit, reads have a 7 s idle limit, and the upstream fetch has an 8 s total budget within the existing 20 s HTTP deadline. These budgets cover the observed sub-five-second startup cases and the 200 ms HLS part cadence. Body limits are 64 KiB for playlists and 4 MiB for a media object. A stalled or disconnected transfer releases its upstream connection and admission slots within the applicable deadline. The session table is bounded to 64 references with a two-minute idle validity window. Media bodies are buffered per request and discarded after delivery. The server keeps the verified player asset in memory.
+
+**Reproduction.** On Windows put FFmpeg, FFprobe, MediaMTX and Node on PATH. Set `LAVN_TEST_BROWSER` to the local Chromium executable. For deterministic HTTP checks run `py -B -m unittest discover -s tests -p test_live_hls_http.py -v`. Run `py -B -m unittest discover -s tests -p test_recording_http.py -v` for the historical HTTP and browser checks. Set `LAVN_RUN_AUTHORIZED_LIVE=1` and run `py -B -m unittest discover -s tests -p test_authorized_live_integration.py -v` for the authenticated live experiment. The fixture creates fresh credentials, two synthetic sources, a browser profile, and disposable recording storage. It reads no physical-camera configuration or existing archive.
+
+**SYS-5 / VT-9 feasibility.** Windows build 26300 on an AMD Ryzen 5 7520U ran Python 3.12.2, MediaMTX 1.23.0, bundled hls.js 1.7.5, FFmpeg/FFprobe 9.1, Node 24.22.0 and Chromium 159.0.8154.113. The 1920 × 1080 input was synthetic H.264 at 20 fps, a one-second GOP, zero B-frames and a 2 Mbit/s encoder setting. Both RTSP publishers were already online. A requestVideoFrameCallback recorded first render per camera from navigation with a valid cookie. In the same runtime run, one-camera sign-in submission to discovery took 187 ms, including the DevTools poll. Full relay and publisher cold startup was outside this increment's measurement.
+
+| Trial | Muxer state at navigation | Camera 1 (ms) | Camera 2 (ms) | Both (ms) |
+| --- | --- | ---: | ---: | ---: |
+| 1 | First use | 4,636 | 2,204 | 4,636 |
+| 1 | Active | 219 | 219 | 219 |
+| 2 | Active | 202 | 268 | 268 |
+| 3 | Active | 435 | 402 | 435 |
+| 4 | Active | 430 | 347 | 430 |
+| 5 | Active | 413 | 363 | 413 |
+| 6 | Active | 397 | 397 | 397 |
+| 7 | Active | 270 | 204 | 270 |
+| 8 | Active | 163 | 213 | 213 |
+| 9 | Active | 180 | 264 | 264 |
+| 10 | Active | 311 | 245 | 311 |
+| 1 | After idle shutdown | 1,755 | 1,821 | 1,821 |
+| 2 | After idle shutdown | 1,392 | 1,308 | 1,392 |
+| 3 | After idle shutdown | 1,829 | 4,410 | 4,410 |
+
+All 14 starts met the 5 s feasibility threshold. The ten active-muxer starts had a 290.5 ms median and 435 ms maximum for both feeds. The three starts after confirmed idle muxer shutdown had a 1,821 ms median and 4,410 ms maximum. Publishers remained online during idle cleanup. The experiment does not prewarm muxers.
+
+**Sustained playback and isolation.** In 61.39 s of continuous viewing, camera 1 presented 20.04 fps and camera 2 presented 20.08 fps. The fixture indexed 31 and 32 valid two-second MP4s, respectively, with no recorder restart during the interval. The historical session API succeeded and a historical range request returned 206 and MP4 data while another historical handle was open. SQLite accepted a brief exclusive lock during active viewing. The four-request mocked blocking-reload test independently verified 503 overload, successful historical discovery and range delivery, and release after timeouts and client disconnects.
+
+| Metric | Camera 1 | Camera 2 |
+| --- | ---: | ---: |
+| Synthetic frame age, min / median / max (ms) | 1,223 / 1,617 / 1,665 | 1,241 / 1,627.5 / 1,681 |
+| Buffered ahead, min / median / max (ms) | 1,071 / 1,360 / 1,501 | 1,005 / 1,352 / 1,469 |
+| New marker from publisher relaunch (ms) | 1,678 | 1,800 |
+| Two new valid recovered-session recordings from relaunch (ms) | 5,839 | 5,826 |
+| Peer frames during outage through viewer recovery | 169 | 162 |
+
+The content-age estimator compares a 100 ms synthetic clock marker painted before encoding with the host time at browser sampling. It has the marker's quantization and an unmeasured compositor sampling delay. Browser resource timings covered 1,296 authorized live requests, including 648 part requests, from navigation through the sustained sample. End-to-end proxy request durations were 2.0 / 40.2 / 1,494.5 ms (min / median / max). Blocking playlist reloads were 43.5 / 198.8 / 354.8 ms. These durations include relay wait and browser overhead. Both recovery trials passed the 30 s feasibility threshold and each peer kept rendering without a reconnect or recorder relaunch. The fixture waited for two valid recordings from each recovered source before proceeding.
+
+**Process and socket sample.** Over the same 61.39 s, one-core CPU usage and end-sample working sets were 9.1% / 40.6 MiB for the HTTP host, 5.2% / 56.8 MiB for MediaMTX, 36.0% / 725.7 MiB for Chromium, and 5.9% / 94.5 MiB for the recorder group. The two synthetic publishers used 27.1% and 26.7% of one core. Reported group working sets sum process samples, which may share pages. The classified `netstat -ano` snapshots showed two relay TCP listeners, one HTTP listener, and one DevTools listener, all loopback. No non-loopback bound sockets or established TCP endpoints appeared at startup, first frames, sustained viewing, either outage, either recovery, or player teardown. The relay had four established TCP endpoints before viewing and after player teardown, five during sustained playback, and six at first frames and each recovered snapshot. Cleanup verified muxer release, process exit, closed fixture ports, and temporary-directory removal. This is a process socket audit, with no packet capture or formal deployment egress verification.
+
+| Acceptance criterion | Increment 3B verdict |
+| --- | --- |
+| LA-1 | **Verified.** Actual relay master, media playlist, initialization object, part, and complete segment returned through the authorized origin. |
+| LA-2 | **Verified.** Per-resource 401/403 checks work for missing and invalidated sessions and other-camera grants. Mock relay counts showed zero upstream calls on denials. Chromium cleared players after both session invalidation and grant revocation. |
+| LA-3 | **Verified.** Exact-recording-only grants received 403 for every media category and an empty live camera list in the deterministic tests and the installed-runtime smoke test. |
+| LA-4 | **Verified for the fixture.** Direct unauthenticated HLS and RTSP media access was denied. Browser-facing references could not open relay media directly. MediaMTX credentials stay server-side. |
+| LA-5 | **Verified.** Deterministic HTTP checks rejected malformed paths and queries, cross-camera references, unsafe playlist URI lines and attributes, redirects, excess sizes and unexpected types. |
+| LA-6 | **Verified.** Chromium rendered through the same-origin route, including 648 part requests and blocking reloads. Explicit delta updates using `YES` and `v2` succeeded against MediaMTX. |
+| LA-7 | **Verified for Windows synthetic feasibility.** 14 of 14 starts met the 5 s threshold, including three observed idle-muxer restarts. |
+| LA-8 | **Verified for Windows synthetic feasibility.** New markers rendered in 1.678 s and 1.800 s after relaunch, with independent viewer and recorder recovery. |
+| LA-9 | **Verified for the bounded tests.** Saturation and timed-out or disconnected transfers released their slots. Live viewing, indexed publication, historical discovery, and range playback continued concurrently. |
+| LA-10 | **Verified for the sampled fixture.** Loopback socket ownership and deterministic teardown checks passed. WHEP LV-8 remains a separate finding. |
+| LA-11 | **Verified.** Historical playback and authorization passed. The full Windows regression passed and the SQLite schema and historical APIs were preserved. |
+| LA-12 | **Verified.** Uses the installed runtime, existing media tools, and the standard library with synthetic sources and disposable archives. |
+
+**Focused checks.** The deterministic live HTTP suite passed all five tests in 2.862 s. The historical HTTP suite passed all 14 tests, including Chromium, in 9.914 s. Its 20-range handle measurement was 205 to 205, within the existing baseline-plus-one threshold. An earlier focused run sampled before request workers exited and failed that measurement. The test now waits for the HTTP workers before both handle samples. The authorized browser suite passed both tests in 211.870 s. The final repeat of `py -B -m unittest discover -s tests -p test_authorized_live_integration.py -v -k runtime_scope` passed in 12.332 s, including exact-recording-only access and denial of direct access to the cookie-free master bootstrap.
+
+**Windows regression.** `py -B -m unittest discover -s tests -v` passed 201 of 213 tests in 213.901 s with three platform-specific and nine opt-in skips. The historical browser test was enabled with `LAVN_TEST_BROWSER`. JavaScript syntax, tracked diff, and new-file whitespace checks passed.
+
+**Legacy opt-in checks.** With `LAVN_RUN_COMPARE=1`, `py -B -m unittest discover -s tests -p test_live_transport_comparison.py -v` passed all six comparison tests in 297.287 s. With `LAVN_RUN_LIVE=1`, `py -B -m unittest discover -s tests -p test_live_loopback.py -v -k strict_browser_udp_listener_boundary` reproduced the WHEP LV-8 failure in 5.448 s. The unchanged assertion detected six Chromium UDP sockets bound outside loopback.
+
+**Verdict.** Increment 3B passed LA-1 through LA-12 in the development Windows loopback fixture. Physical cameras, Raspberry Pi performance, production identity and session management, deployed security isolation, and formal SYS-1 / SYS-2 / SEC-2 / VT-8, SYS-5 / VT-9, and NET-1 / NET-3 / VT-2 verification remain open. The next development increment is to verify process-level separation of relay credentials and capture readers with disposable sources.
 
 ### P2 Phase 2C Increment 3A.1 browser socket controls and low-latency HLS
 
@@ -565,13 +637,13 @@ The tests used locally configured IP addresses and Tapo Camera Accounts. The cur
 | NET-3 / VT-2 | Re-establish a lost stream within 30 s | **Partially demonstrated on Windows:** both physical cameras recovered automatically. Manual power restoration to the streaming log took 24.669 s and 23.774 s. Power removal to the unavailable log took 6.967 s and 5.889 s, exceeding the separate 5 s loss-report target in both runs. The loss-report acceptance definition, RTSP reachability timing, and Pi 5 behavior remain open. |
 | SYS-4, DET-3 / VT-4; DET-1 / VT-3 | Selectable models through a common adapter; default-model benchmark. Table 4 summarizes ≥90% true positives; Table 1 includes a ±5% expression. | **Deferred:** implement/test default and alternative models without engine changes; confirm benchmark acceptance interpretation before formal sign-off. §4 specifies 100 pre-labeled clips. |
 | CLP-1 / VT-5; STO-1 / VT-6 | 2 ± 1-minute event clips including pre-roll; seven-day rolling retention within stated tolerance | **Foundational recording demonstrated:** live MP4 publication and offline adjacent-segment assembly succeeded. Event clips, pre-roll and rolling retention remain deferred. The observed budget overshoot must be addressed or bounded before STO-1 / VT-6 verification. |
-| SYS-1, SYS-2, SEC-2 / VT-8 | On-prem processing/storage, no video sent to internet-hosted services, authenticated dashboard | **Loopback playback demonstrated:** a development token and server-owned grant gate access to generated recordings on Windows. The low-latency HLS experiment passed the sampled loopback bound-socket audit. Deployment egress, live authorization, and production dashboard authentication remain untested. |
-| SYS-5 / VT-9 | Both live dashboard feeds within 5 s | **Partially demonstrated:** ten warm loopback HLS trials presented both synthetic feeds within 5 s in Windows Chromium. Authenticated dashboard, physical cameras, and target-platform verification remain open. |
+| SYS-1, SYS-2, SEC-2 / VT-8 | On-prem processing/storage, no video sent to internet-hosted services, authenticated dashboard | **Partially demonstrated:** the local development session and a whole-camera grant gate each synthetic live HLS object. The authorized historical path still supports its existing exact-recording grants. Target deployment egress and production authentication remain open. |
+| SYS-5 / VT-9 | Both live dashboard feeds within 5 s | **Partially demonstrated:** Windows loopback HLS trials use first rendered frames from synthetic 1080p sources. See the Increment 3B timings above. Physical cameras, target-platform capacity, and the integrated dashboard remain open. |
 | SYS-6 / VT-7; SYS-7 / VAL-1 | Event notification within 30 s of confirmation; setup within 5 min and integrated residential workflow | **Deferred:** the associated end-to-end capabilities are not implemented. |
 
 ## 6. Current Repository State
 
-**Implementation baseline for this handoff.** Phase 2B builds on the Phase 2A index and manifest recovery tracked in `4eeadff`. The retrieval tests use temporary archives and synthetic records and feeds.
+**Implementation baseline for this handoff.** The authorized live increment builds on the HLS comparison tracked in `2eae9a0`. Retrieval and live tests use temporary archives and synthetic records and feeds.
 
 ```text
 LAVN/
@@ -581,6 +653,10 @@ LAVN/
   AGENTS.md
   README.md
   requirements.txt
+  experiments/
+    authorized_live/
+    live_hls/
+    live_loopback/
   docs/
     _ELEC490_Group1_ProjectBlueprint.pdf
     DEVELOPMENT_HANDOFF.md
@@ -599,6 +675,7 @@ LAVN/
     recording_decoder.py
     recording_http.py
     recording_http_ui/
+    live_hls.py
     _recording_media_process.py
     _recording_media_windows.py
   tests/
@@ -614,6 +691,10 @@ LAVN/
     test_recording_packet_seek.py
     test_recording_decoder.py
     test_recording_http.py
+    test_live_hls_http.py
+    test_authorized_live_integration.py
+    test_live_transport_comparison.py
+    test_live_loopback.py
     recording_http_browser.mjs
 ```
 
@@ -645,11 +726,11 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | Prototype same-origin HLS authorization over loopback using disposable feeds. | Authorize each playlist, init object, part and segment against its camera grant. Verify blocking reload, revocation, expiry, denial of direct relay access, and unchanged listener and recorder isolation. |
+| 1 | Define and verify same-host relay and session isolation with disposable feeds. | Keep upstream credentials and RTSP readers within the service boundary. Verify only authorized clients can reach live objects through the intended origin before considering LAN access. |
 | 2 | Validate clock evidence and unknown-time policy for capture-UTC retrieval. | Verify live RTSP packet association across reordered video and reconnects before enabling capture-UTC queries. |
 | 3 | Deploy on the Raspberry Pi 5 and verify physical recovery. | Check camera profiles, ONVIF discovery, 1080p feasibility, and POSIX SIGTERM cleanup. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 4 | Implement retention and storage-capacity management. | Measure camera bitrate and usable Pi storage. Bound or mitigate recording-budget overshoot before verifying STO-1 / VT-6, and check that retention preserves intended recordings. |
 | 5 | Prototype the detector input separately from recording, then define the common model adapter. | Verify that the 5 fps default reaches 4–6 fps at the detection input under concurrent load. Check frame age and recording performance with a slow model. Compare primary sampling with the secondary source and test two compatible models. |
 | 6 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** Verify a small authorized HLS route with the same disposable sources and strict socket checks. Raspberry Pi seek, decode, playback, and live transport verification remain gated by power availability.
+**Next milestone.** Verify relay credential and process isolation with disposable sources. Raspberry Pi seek, decode, playback, and live transport verification remain gated by power availability.

@@ -254,7 +254,7 @@ class LiveFixture:
             if result:
                 return result
             sleep(0.05)
-        logs = "\n".join(f"{path.name}: {path.read_text(encoding='utf-8', errors='replace')[-6000:]}"
+        logs = "\n".join(f"{path.name}: {self.log(path.name)[-6000:]}"
                          for path in sorted(self.root.glob("*.log")))
         self.fail(f"Timed out waiting for {description}.\n{logs.replace(str(self.root), '<fixture>')}")
 
@@ -491,7 +491,7 @@ class LiveLoopbackTests(unittest.TestCase):
             counts[name] = len(added)
         return counts
 
-    def recovery(self, fixture, browser, catalog, affected):
+    def recovery(self, fixture, browser, catalog, affected, *, audit_outage=None):
         peer, = set(NAMES) - {affected}
 
         def pre_outage_inventory():
@@ -525,6 +525,8 @@ class LiveLoopbackTests(unittest.TestCase):
                          and sample["timeOrigin"] + event["at"] >= interrupted), None)
 
         detection = fixture.wait_for(detect, "browser noticed the affected source outage", 6)
+        if audit_outage is not None:
+            audit_outage()
         held_at = monotonic()
         while monotonic() - held_at < 2:
             observe()

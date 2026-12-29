@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LAVN authorized live experiment</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.45 system-ui, sans-serif; background: #141a20; color: #ebf0f4; }
+  main { max-width: 80rem; margin: 2rem auto; padding: 0 1rem; }
+  #feeds { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(25rem, 100%), 1fr)); gap: 1rem; }
+  section { background: #212b35; padding: 1rem; border-radius: .45rem; }
+  h2, p { margin: 0 0 .6rem; }
+  video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #080a0c; }
+</style>
+<script defer src="/live-runtime.js"></script>
+<script defer src="/live-player.js"></script>
+<script defer src="/live-auth.js"></script>
+<main>
+  <h1>Authorized live feeds</h1>
+  <form id="live-sign-in" hidden>
+    <label>Development token <input id="live-token" type="password" required autocomplete="off"></label>
+    <button>Sign in</button>
+  </form>
+  <p id="live-status" role="status"></p>
+  <div id="feeds"></div>
+</main>
+</html>

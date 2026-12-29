@@ -1,4 +1,4 @@
-"""Loopback-only development browsing and delivery of authorized recordings."""
+"""Loopback development browsing, recording delivery, and optional live HLS."""
 
 import argparse
 from base64 import b64decode, urlsafe_b64encode
@@ -17,6 +17,7 @@ from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 import warnings
 
+from live_hls import LiveError
 import recording_catalog as catalog
 import recording_media as media
 from recording_index import SegmentId
@@ -33,6 +34,9 @@ _COOKIE = "lavn_development"
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{32,128}")
 _DECIMAL = re.compile(r"0|[1-9][0-9]{0,17}")
 _RANGE = re.compile(r"bytes=([0-9]{0,20})-([0-9]{0,20})", re.ASCII | re.IGNORECASE)
+_LIVE_CAMERA = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_CSP = ("default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; "
+        "media-src 'self'{media}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,9 @@ class DevelopmentGrant:
 
     def permits(self, identity):
         return identity.camera_id in self.cameras or identity in self.recordings
+
+    def permits_live(self, camera):
+        return camera in self.cameras
 
 
 class _ResponseError(Exception):
@@ -136,7 +143,7 @@ class RecordingHTTPServer(ThreadingHTTPServer):
     request_queue_size = MAX_REQUESTS
     daemon_threads = False
 
-    def __init__(self, recording_catalog, grant, token, *, port=0, request_timeout=_REQUEST_TIMEOUT):
+    def __init__(self, recording_catalog, grant, token, *, port=0, request_timeout=_REQUEST_TIMEOUT, live=None):
         if (not isinstance(grant, DevelopmentGrant) or not isinstance(token, str)
                 or not _TOKEN.fullmatch(token) or not 0 < request_timeout <= _REQUEST_TIMEOUT):
             raise ValueError("invalid local development settings")
@@ -169,6 +176,19 @@ class RecordingHTTPServer(ThreadingHTTPServer):
         assets = Path(__file__).with_name("recording_http_ui")
         self.assets = {"/": ("text/html; charset=utf-8", (assets / "index.html").read_bytes()),
                        "/playback.js": ("text/javascript; charset=utf-8", (assets / "playback.js").read_bytes())}
+        self.live = live
+        if live is not None:
+            for camera in live.cameras:
+                self.catalog._check_camera(camera)
+            experiment = Path(__file__).resolve().parents[1] / "experiments"
+            authorized = experiment / "authorized_live"
+            self.assets.update({
+                "/live": ("text/html; charset=utf-8", (authorized / "index.html").read_bytes()),
+                "/live-auth.js": ("text/javascript; charset=utf-8", (authorized / "auth.js").read_bytes()),
+                "/live-player.js": ("text/javascript; charset=utf-8",
+                                    (experiment / "live_hls" / "viewer.js").read_bytes()),
+                "/live-runtime.js": ("text/javascript; charset=utf-8", live.runtime()),
+            })
         super().__init__((LOOPBACK, port), _Handler)
         self.origin = f"http://{LOOPBACK}:{self.server_port}"
 
@@ -281,7 +301,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._limit_write()
         self.wfile.write(data)
 
-    def _headers(self, status, kind, size, extra=()):
+    def _headers(self, status, kind, size, extra=(), *, live_page=False):
         self._limit_write()
         self._committed = True
         self.close_connection = True
@@ -290,8 +310,7 @@ class _Handler(BaseHTTPRequestHandler):
             ("Content-Type", kind), ("Content-Length", str(size)), ("Cache-Control", "no-store"),
             ("Connection", "close"), ("X-Content-Type-Options", "nosniff"),
             ("Cross-Origin-Resource-Policy", "same-origin"), ("Referrer-Policy", "no-referrer"),
-            ("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
-             "connect-src 'self'; media-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
+            ("Content-Security-Policy", _CSP.format(media=" blob:" if live_page else "")),
             *extra,
         ):
             self.send_header(name, value)
@@ -405,6 +424,32 @@ class _Handler(BaseHTTPRequestHandler):
                     self._write(chunk)
                     remaining -= len(chunk)
 
+    def _live(self, parts, target, context):
+        if self.server.live is None:
+            raise _ResponseError(404, "not_found")
+        raw = self.requestline.split()[1]
+        if raw != self.path or not raw.isascii() or "#" in raw or raw.endswith("?"):
+            raise _ResponseError(400, "invalid_live_request")
+        if len(parts) == 3 and not target.query:
+            cameras = sorted(camera for camera in self.server.live.cameras
+                             if self.server.grant.permits_live(camera))
+            return self._json(200, {"cameras": cameras})
+        if len(parts) != 5 or not _LIVE_CAMERA.fullmatch(parts[3]):
+            raise _ResponseError(400, "invalid_live_request")
+        camera, resource = parts[3:]
+        if context is not self.server._context or not self.server.grant.permits_live(camera):
+            raise _ResponseError(403, "access_denied")
+        if self.command != "GET":
+            raise _ResponseError(405, "method_not_allowed", (("Allow", "GET"),))
+        if self._header("Range") is not None:
+            raise _ResponseError(400, "live_range_unsupported")
+
+        def write(kind, body):
+            self._headers(200, kind, len(body))
+            self._write(body)
+
+        self.server.live.deliver(camera, resource, target.query, self._deadline, write)
+
     def _dispatch(self):
         self._check_origin()
         if len(self.path) > 2048 or not self.path.startswith("/") or self.path.startswith("//"):
@@ -418,7 +463,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._login()
         if target.path in self.server.assets and not target.query:
             kind, data = self.server.assets[target.path]
-            self._headers(200, kind, len(data))
+            self._headers(200, kind, len(data), live_page=target.path == "/live")
             if self.command != "HEAD":
                 self._write(data)
             return
@@ -433,15 +478,17 @@ class _Handler(BaseHTTPRequestHandler):
             self._list("segments", parts[3], target.query, session_id=parts[5])
         elif len(parts) == 6 and parts[1:3] == ["api", "media"] and not target.query:
             self._deliver(parts[3:], context)
+        elif parts[1:3] == ["api", "live"]:
+            self._live(parts, target, context)
         else:
             raise _ResponseError(404, "not_found")
 
     def do_GET(self):
         try:
             self._dispatch()
-        except _ResponseError as error:
+        except (_ResponseError, LiveError) as error:
             if not self._committed:
-                self._json(error.status, {"error": error.code}, error.headers)
+                self._json(error.status, {"error": error.code}, getattr(error, "headers", ()))
         except (catalog.CatalogError, media.MediaAccessError) as error:
             if not self._committed:
                 status, label = _ERRORS.get(type(error), (503, "recording_unavailable"))

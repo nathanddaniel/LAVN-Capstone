@@ -428,6 +428,8 @@ class RecordingHTTPTests(unittest.TestCase):
             for _ in range(3):
                 self.assertEqual(request(server, "GET", route, auth)[0], 200)
             self.wait_for_slots(server)
+            # Sample between requests after the socket and worker timer close.
+            server._threads.join()
             gc.collect()
             before = fixtures.process_handles()
             started = monotonic()
@@ -435,6 +437,7 @@ class RecordingHTTPTests(unittest.TestCase):
                 self.assertEqual(request(server, "GET", route, auth | {"Range": "bytes=0-31"})[2], self.contents[:32])
             elapsed = monotonic() - started
             self.wait_for_slots(server)
+            server._threads.join()
             gc.collect()
             after = fixtures.process_handles()
             if before is not None:
