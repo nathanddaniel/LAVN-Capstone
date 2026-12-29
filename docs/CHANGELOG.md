@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-29 — Verify the common model adapter and lifecycle with trusted fixtures
+
+- **Files.** Added `experiments/model_adapter.py` and `tests/test_model_adapter.py`. Updated the development handoff and changelog.
+- **Decision and evidence.** A trusted registry selects immutable model specifications and validated settings. Per-camera workers consume the existing latest-frame slots and validate bounded results with host-controlled provenance. In the 60 s repeat, the RGB object fixture admitted 599 frames and completed 240 results with 358 input replacements. The gray8 label fixture completed all 120 admitted frames. Decoder reconnection and an induced adapter failure preserved both recorder launches and authorized retrieval.
+- **Verification.** The unchanged pre-change index gate passed in 4.910 s. The model suite passed ten deterministic cases with one opt-in skip in 0.591 s, and the final opt-in run passed 11 in 93.668 s. The unchanged opt-in detector suite passed 13 in 254.509 s. Focused recording, indexing and playback checks passed 52 tests. The full Windows regression passed 276 of 300 in 309.835 s with 24 declared skips. Syntax and whitespace checks passed.
+- **Traceability and follow-up.** MA-1 through MA-10 pass for Windows synthetic feasibility under the experimental SYS-4 / DET-3 adapter contract. Start P3 Phase 3B Increment 2 with a real default model and benchmark. Preserve NET-2, unknown production capture UTC and the RM-7 PARTIAL PASS. Formal V&V, physical cameras and Raspberry Pi capacity remain open.
+
 ### 2026-12-29 — Generalize experimental detector input profiles
 
 - **Files.** Updated `experiments/detector_input.py`, `tests/test_detector_input.py`, and the development documentation.
