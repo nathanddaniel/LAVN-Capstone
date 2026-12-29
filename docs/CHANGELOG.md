@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-29 — Evaluate capture-UTC evidence with marked synthetic recordings
+
+- **Files.** Added `tests/test_capture_timing.py` and updated the development handoff and changelog.
+- **Decision and evidence.** Observe bounded complete progress blocks and independently recover pre-encode frame IDs from finalized MP4 packets and decoded PTS. The 98.890 s Windows loopback run matched 2,636 frames across seven segments. Both recorders published and indexed during capture. The first recorder reconnected into a new session while the peer continued. Some CSV spans exceeded the measured media duration, including 800 ms at CFR startup. Progress did not identify its corresponding packet in any live configuration. Capture UTC stayed unknown in SQLite.
+- **Verification.** Metadata regression passed 32 tests in 27.092 s. The focused run passed three deterministic tests, one generated-media test and one opt-in two-camera timing trial in 99.814 s. The full Windows regression passed 248 of 268 tests in 273.502 s with 20 declared skips. Tracked and new-file whitespace checks passed. See the handoff for fixture settings, residual distributions and CT-1 through CT-10.
+- **Traceability and follow-up.** PASS for synthetic feasibility under CT-1 through CT-10, supporting local recording work toward CLP-1 / VT-5 and STO-1 / VT-6. Evaluate session-scoped packet observations, then characterize camera clock and exposure timing on the target. RM-7 remains PARTIAL PASS. Production clock and age policy, capacity headroom, safe POSIX deletion, Raspberry Pi tests and formal V&V remain open.
+
 ### 2026-12-29 — Schedule retention and recover camera budget in disposable Windows archives
 
 - **Files.** Added `scripts/retention_maintenance.py` and `tests/test_retention_maintenance.py`. Extended the existing planner, deletion component and Windows helper with bounded finalized selection, journal inspection, typed contention and an archive lease. Updated the recorder guard and supervision to support a fixture-only budget recovery hook.
