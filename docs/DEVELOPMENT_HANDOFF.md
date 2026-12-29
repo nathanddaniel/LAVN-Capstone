@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P2 Phase 2E Increment 2 investigates packet identity with disposable Windows recording fixtures. Unique H.264 slice evidence can associate input packet dumps with finalized packets and decoded source markers. Network receipt, per-packet pre-mux timing, and progress-to-packet identity remain unsupported, so the live index keeps capture UTC unknown. Phase 2D Increment 3 remains a partial pass and production automatic retention is disabled. Production age and clock policy, formal verification, and Raspberry Pi testing remain open.
+**Status.** P3 Phase 3A Increment 1 passed detector-input feasibility with two authorized disposable Windows loopback sources. Each experimental decoder uses a bounded latest-frame handoff and met the 4–6 fps steady-state target alongside recording and indexing. Production capture UTC stays unknown. Phase 2D Increment 3 remains a partial pass and production automatic retention is disabled. Production age and clock policy, formal verification, and Raspberry Pi testing remain open.
 
 **Evidence.** Current behavior is based on the source and tests. The latest timing evidence uses generated media and disposable loopback archives. Earlier physical-camera, VLC, probe and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -28,6 +28,7 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 | [scripts/recording_metadata.py](../scripts/recording_metadata.py) | Segment identities and durations, strict timing validation, independent manifest-row recovery, and experimental server-time estimators. Live publications use unknown capture UTC. |
 | [tests/test_capture_timing.py](../tests/test_capture_timing.py) | Pre-encode source frame markers, independent packet and decoded-frame checks, bounded progress observations, and opt-in two-camera synthetic RTSP timing. |
 | [tests/test_packet_timing.py](../tests/test_packet_timing.py) | H.264 access-unit evidence, FFmpeg diagnostic controls, generated matrix and opt-in packet timing with the two-camera fixture. |
+| [experiments/detector_input.py](../experiments/detector_input.py), [tests/test_detector_input.py](../tests/test_detector_input.py) | Loopback-only FFmpeg detector reader, frame ownership contract, single-frame handoff, and generated and opt-in two-camera feasibility tests. |
 | [scripts/recording_index.py](../scripts/recording_index.py) | Local SQLite catalog for both cameras, with trusted publication registration, inventory filters, timing updates, and offline and incremental reconciliation. |
 | [scripts/recording_catalog.py](../scripts/recording_catalog.py) | Separate SQLite v2 reader for identity browsing, session-relative matching, and bounded coverage inspection. |
 | [scripts/recording_media.py](../scripts/recording_media.py), [scripts/_recording_media_windows.py](../scripts/_recording_media_windows.py) | Authorized, handle-relative MP4 opening and segment-local seek planning. The native Windows helper opens and verifies children relative to the parent handle. |
@@ -62,6 +63,79 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and live and historical deployment, LAN access, production rolling retention, capture-UTC calibration, audio, inference, events, the integrated dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P3 Phase 3A Increment 1 detector input and bounded sampling
+
+**Scope and traceability.** The November 4 blueprint's NET-2 / VT-2 detector-input baseline is 5 ± 1 fps. This Windows synthetic experiment tests actual admitted and consumed frames at 4–6 fps per camera with parallel recording and indexing. It supports the future DET-3 / VT-4 common input boundary without defining the model adapter. SYS-1 / SYS-2 local handling, SYS-3 concurrent ingestion, NET-1 delivery, NET-3 recovery, and SEC-2 authentication remain subject to their formal verification procedures. The experimental profile is 320 × 180 gray8, which preserves the fixture's 16:9 aspect ratio. The profile is provisional and places no grayscale constraint on a later adapter.
+
+**Architecture and frame contract.** One loopback MediaMTX publisher per camera feeds an ordinary video-only H.264 stream-copy recorder and a separately authorized detector decoder. The recorder retains its 30 s segment target and post-rename SQLite registration. The detector retains exactly one pending frame in a camera-scoped slot. Each frozen envelope contains the canonical camera ID, monotonically advancing reader generation and sequence, dimensions, pixel format, immutable owned bytes and a monotonic timestamp taken after complete pipe assembly. Buffered assembly checks the configured byte count and rejects a partial terminal frame. Rawvideo carries neither a source PTS nor its time base, so both fields are absent in live envelopes. A detector reader generation is independent of a recorder session. Capture UTC stays unknown.
+
+FFmpeg first applies a presentation-time `select` filter with approximately 200 ms spacing, then area downscales to grayscale. Output uses passthrough timing, so it selects existing frames without using frame-rate duplication. The reader rejects unverified marker evidence in this fixture and drops candidate frames separated by less than 120 ms of host observation time to limit burst delivery after probe or buffering delays. These host observations provide no source PTS reconstruction. Pre-selection `showinfo` counts measure reported decoded frames, and complete raw frames measure delivered selections. The fixtures verify sample identity independently using complementary luminance markers painted before encoding and wide enough to survive grayscale and resizing. The host also records when each marker was painted. Synthetic source-to-consumer age includes publisher, encoder, relay, decoder and consumer handling. Host observation-to-consumer age starts at complete raw frame assembly.
+
+**Ownership and failure policy.** A later admission replaces an unread pending frame, and taking a frame clears it. Retained consumer bytes are immutable. The slot rejects the wrong camera, image format, duplicate or regressing sequence, prior generation, and stale or future host observations. The 800 ms fixture freshness budget expires a pending frame and exposes stale input. EOF, timeout or interruption invalidates the generation and clears its slot. The next reader starts a fresh generation. Shutdown invalidates the slot and wakes waiters. Counters distinguish admission, consumption, unread replacement, invalidation and rejection. Detector drops are separate from recording delivery and do not measure transport packet loss.
+
+**Resource limits.** Each live slot retains at most 57,600 image bytes, or 115,200 for both. Each reader assembles one image at a time using a fixed-size scratch buffer and an immutable result. A consumer can retain its current frame while the producer assembles and replaces the pending frame, and the known fixture consumers each hold one. Test metrics retain at most 2,048 events per stream and source references at most 3,200 timestamps per publisher. Each reader uses one FFmpeg child, one supervisor, one image pipe reader and one diagnostics drain. The drain counts decode reports, discards all diagnostic text and reads chunks of at most 2,049 bytes. Startup and stalled-frame deadlines are 9 s and 1.5 s, with at most eight attempts and 0.35–1.4 s backoff. The test enforces a shared 260 s scenario deadline for orchestration, with bounded decode, child reaping and worker waits. Two FFmpeg decode threads per reader and one filter thread were used.
+
+**Windows fixture and reproduction.** Windows 11 build 26300, AMD Ryzen 5 7520U, Python 3.12.2, SQLite 3.43.1, FFmpeg/FFprobe 9.1 full build and MediaMTX 1.23.0. Run `py -B -m unittest discover -s tests -p test_detector_input.py -v` for deterministic and generated-media verification. Set `LAVN_RUN_DETECTOR_INPUT=1` for the disposable RTSP trial. Both configurations used two 1920 × 1080, 20 fps YUV420p publishers with two x264 ultrafast threads, zero B-frames, zerolatency, one-second GOP and 2 Mbit/s rate settings. Each source included tiled luma texture and two moving textured shapes. These controlled graphics exercise motion and frame identity. Real surveillance video adds noise, complex motion, lighting changes and Wi-Fi variability. Camera-specific fixture credentials read only the corresponding loopback source. The detector uses neither the authenticated HTTP media path nor a production camera connection. The baseline and instrumented windows each measured 60 s after an eight-second warm-up. Compare the 320 × 180 live format with 640 × 360 only in the generated test. Both selected the same 17 distinct VFR source frames from 80 submitted images, with 57,600 and 230,400 bytes per sample respectively.
+
+**First live trial.** The first complete opt-in command passed all six tests in 169.113 s. Detector admissions and normal retrieval agreed exactly in every steady window. The observer sampled 1,201 and 1,200 pre-selection decode reports, about 20 fps on both sources. Decoders delivered 301 and 300 complete selected frames, of which the host pace guard discarded one and two. Both streams had zero invalid marker evidence and zero reader relaunches during the measurement.
+
+| Camera | Admission and normal retrieval over six consecutive 10 s windows (fps) | Admitted / read | First valid from launch (ms) | Host observation age min / median / max (ms) | Source marker age min / median / max (ms) |
+| --- | --- | --- | ---: | --- | --- |
+| camera-1 | 5.0 / 4.9 / 5.1 / 4.9 / 5.0 / 5.1 | 300 / 300 | 453 | 0 / 0 / 31 | 93 / 109 / 235 |
+| camera-2 | 5.0 / 4.8 / 5.0 / 5.0 / 5.0 / 5.0 | 298 / 298 | 469 | 0 / 0 / 16 | 62 / 109 / 391 |
+
+Zeros indicate that the local observation and retrieval clock readings agreed at the available resolution. The 12 s slow-consumer check used a 1.25 s processing pause, admitted 60, retrieved 10 and replaced 49 unread frames. Host age was 0 / 93.5 / 172 ms and source marker age was 109 / 195 / 296 ms across ten samples. Producer throughput remained 5 fps and the slot never held more than one unread frame.
+
+Both ordinary recorders finalized and indexed two segments during each steady configuration, with no recorder restarts during measurement. The initial publication intervals were 29.938 / 29.922 s for the baseline and 29.922 / 29.859 s with sampling. The test verified H.264, 1920 × 1080, 18–22 fps, strict FFmpeg decoding, unauthorized HTTP 401 and approved byte-range 206. A brief exclusive SQLite transaction succeeded during capture. An induced detector-only kill restored valid input in 1.281 s while both recorders remained in their original sessions. A source pause exposed stale or unavailable input and cleared the pending frame. On source replacement, the first new marker arrived after 1.359 s in detector generation four. The peer stayed in generation one, continued sampling, and published in its original recorder session. Camera 1's recorder retried after the source interruption. The fault sequence and shutdown completed without a reader or recorder shared failure.
+
+| First trial resource sample | Recording-only | Recording plus detectors |
+| --- | ---: | ---: |
+| Aggregate CPU, one-core percent | 64.43 | 87.92 |
+| MediaMTX CPU | 3.28 | 4.22 |
+| Both publisher processes CPU | 44.09 | 51.64 |
+| Both recorder processes CPU | 1.56 | 1.69 |
+| Both detector processes CPU | — | 14.11 |
+| Python process CPU | 15.49 | 16.25 |
+| Aggregate peak sampled working set (bytes) | 244,473,856 | 341,762,048 |
+| Both detector processes peak sampled working set (bytes) | — | 93,478,912 |
+
+CPU uses the user-plus-system time delta over 60 s, normalized so 100% represents one logical core. Working sets are sampled approximately every 0.5 s with 121 snapshots per window. Aggregate peak is a simultaneous sum. Shared pages can appear in multiple working sets. Python includes publisher scene generation, supervision, consumers, and the index writer. These are sampled Windows fixture values with no Raspberry Pi throughput implication.
+
+**Per-process repeat.** The expanded sample ran alongside the Windows regression and is reported separately from the first trial. Both camera slots admitted and delivered 299 distinct frames in 60 s. All 10 s windows were 4.9–5.1 fps. The two decode counts were 1,199 and 1,201, and one selected output per camera was intentionally paced out. Source-marker ages were 78 / 109 / 234 ms and 93 / 110 / 219 ms. The first samples arrived in 718 and 640 ms. Two recordings per camera were indexed in both modes. Baseline publication intervals were 29.938 and 30.156 s. With detector readers they were 30.156 and 30.157 s.
+
+| Process in repeat | Recording-only CPU % / peak MiB | Recording plus detectors CPU % / peak MiB |
+| --- | ---: | ---: |
+| MediaMTX | 2.32 / 38.33 | 3.80 / 39.00 |
+| Camera 1 publisher | 29.45 / 51.72 | 22.94 / 53.79 |
+| Camera 2 publisher | 27.73 / 50.94 | 22.45 / 54.57 |
+| Camera 1 recorder | 0.36 / 25.02 | 0.73 / 25.64 |
+| Camera 2 recorder | 0.42 / 24.94 | 0.49 / 25.63 |
+| Camera 1 detector | — | 6.35 / 42.68 |
+| Camera 2 detector | — | 5.86 / 45.50 |
+| Python fixture | 11.98 / 45.91 | 18.72 / 48.61 |
+| Aggregate | 72.27 / 235.60 | 81.35 / 330.21 |
+
+All six tests passed on the expanded repeat in 168.341 s. The 12 s slow test again admitted 60 frames, delivered ten and replaced 49. Host age was 0 / 102 / 187 ms, and source-marker age was 109 / 203 / 297 ms. First valid output after the decoder-only kill took 1.266 s. First output from the new publisher generation took 1.516 s from launch. The peer remained connected, retry behavior stayed camera-local, and the explicit reader, publisher and recorder cleanup checks passed.
+
+**Focused regression and cleanup.** The default detector suite passed five tests in 0.331 s with the opt-in live test skipped. Focused Windows runs with `py -B -m unittest discover -s tests -p <pattern> -v` passed all 13 live-index tests (`test_live_recording_index.py`, 8.586 s), all 14 historical HTTP tests (`test_recording_http.py`, 9.140 s, with Chrome enabled), and all seven live HLS HTTP tests (`test_live_hls_http.py`, 2.810 s). The cleanup check found zero remaining detector experiment processes and zero detector fixture directories.
+
+**Full Windows regression.** `py -B -m unittest discover -s tests -v` passed 260 of 282 in 309.435 s with 22 declared platform or opt-in skips. The suite covered recording, indexing, catalog, retrieval, packet seek, playback, authorization and retention. Chrome 159.0.8154.113 and Node 24.22.0 were used for historical browser playback. Syntax and tracked and new-file whitespace checks passed.
+
+| Gate | Evidence |
+| --- | --- |
+| DI-1 | **PASS.** Traceable NET-2 scope, independent decoder path, and explicit frame and clock contract. |
+| DI-2 | **PASS.** Both 1080p20 sources delivered 4.8–5.1 valid fps across all measured 10 s windows in both trials. |
+| DI-3 | **PASS.** Verified dimensions, gray8 sizes and distinct, advancing source markers in generated and live media. |
+| DI-4 | **PASS.** Both slots retain at most one pending immutable frame. Ownership and single retrieval held across 999 unread replacements in the slot test. |
+| DI-5 | **PASS.** Slow consumption preserved 5 fps admission and offered current frames with bounded age. |
+| DI-6 | **PASS.** Rejected malformed and partial bytes, duplicate sequences, stale, foreign and prior-generation evidence. Actual VFR identifiers advanced without output replay. |
+| DI-7 | **PASS.** Isolated a decoder-only kill from both recorders. Source interruption cleared stale input, and a new generation recovered while the peer continued. |
+| DI-8 | **PASS.** Both recorders published and indexed during sampling. Strict decode and authorized retrieval passed. |
+| DI-9 | **PASS.** Verified bounded slots, workers, retry and cleanup, plus comparable Windows measurements at aggregate and individual process levels. |
+| DI-10 | **PASS.** The full Windows regression passed with declared skips. Tier-1 synthetic motion scoring is the next bounded increment. |
+
+**Overall verdict: PASS for Windows synthetic feasibility.** Supports NET-2 with the tested fixture. Formal VT-2, physical-camera verification and Raspberry Pi resource testing remain open. RM-7 remains **PARTIAL PASS**. Production capture UTC stays unknown.
 
 ### P2 Phase 2E Increment 2 packet-level timing feasibility
 
@@ -1064,10 +1138,10 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | Investigate P3 detector-input feasibility and frame sampling. | Keep sampling separate from the high-quality recording path. Exercise a bounded latest-frame handoff and the NET-2 baseline of 4–6 fps under concurrent load. Measure frame age and recording continuity with a slow consumer. |
+| 1 | Prototype Tier-1 motion scoring with the experimental detector input. | Compare successive grayscale frames per camera and reset comparison state on stale input or a reader generation change. Use labeled synthetic motion and no-motion sequences. Measure processing cost and confirm 4–6 fps detector input and continued recording under load. |
 | 2 | Deploy on the Raspberry Pi 5 and verify physical recovery. | Check camera profiles, ONVIF discovery, 1080p feasibility, and POSIX SIGTERM cleanup. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 3 | Verify retention capacity and relay isolation on the target. | Measure actual bitrate, usable storage, buffered and staged growth, and write endurance. Establish operating headroom and validate least-privilege deployment. Evaluate safe POSIX deletion and power-loss recovery on disposable target storage as separate work before any production activation or formal VT-6. |
 | 4 | Revisit source timing when authorized camera and target testing are available. | Characterize sender clock and exposure-to-encoder delay with a synchronized optical reference. Use a packet audit hook or trace only if a capture-time requirement justifies it. |
 | 5 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** Start bounded P3 detector-input and sampling feasibility while capture UTC remains unknown. Further clock work depends on authorized physical-camera testing and Raspberry Pi availability. Target seek, decode, playback, live transport, storage and deployment isolation verification also remain open.
+**Next milestone.** Exercise a standalone Tier-1 motion score on the experimental frame input with synthetic fixtures. Establish how it behaves across a slow consumer, stale input and reconnect before considering event logic or model integration. Capture UTC stays unknown. Target performance and authorized physical-camera verification remain deferred.

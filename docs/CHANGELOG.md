@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-29 — Verify bounded detector frame sampling with two synthetic feeds
+
+- **Files.** Added `experiments/detector_input.py` and `tests/test_detector_input.py` and updated the development handoff and changelog.
+- **Decision and evidence.** Independently decode each authorized disposable source, select distinct frames by presentation time, and hand off one provisional 320 × 180 gray8 frame per camera. The two 1080p20 feeds delivered 4.8–5.1 valid fps in consecutive 10-second windows while recording and indexing. The slow consumer retrieved ten of 60 admitted frames in 12 s with 49 unread replacements. Decoder-only failure and source reconnect preserved peer operation.
+- **Verification.** Default detector tests passed five with one opt-in skip in 0.331 s. Both opt-in trials passed six tests, in 169.113 and 168.341 s. Focused live-index, historical HTTP and live HLS HTTP suites passed 13, 14 and seven tests respectively. The full Windows regression passed 260 of 282 in 309.435 s with 22 declared skips. Syntax, whitespace and fixture cleanup checks passed.
+- **Traceability and follow-up.** DI-1 through DI-10 pass for Windows synthetic feasibility supporting NET-2. Prototype standalone Tier-1 motion scoring next. Formal VT-2, physical-camera behavior and Raspberry Pi capacity remain open. RM-7 remains PARTIAL PASS and production capture UTC stays unknown.
+
 ### 2026-12-29 — Verify conditional packet timing associations
 
 - **Files.** Added `tests/test_packet_timing.py`, added a post-inspection test hook to `tests/test_capture_timing.py`, and updated the development handoff and changelog.
