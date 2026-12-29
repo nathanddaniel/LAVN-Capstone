@@ -1,5 +1,6 @@
 """Native Windows single-component opens for the local media service."""
 
+from contextlib import contextmanager
 import ctypes as ct
 from ctypes import wintypes as w
 import msvcrt
@@ -32,6 +33,9 @@ _INVALID_HANDLE = ct.c_void_p(-1).value
 _NO_MORE_FILES = 18
 _RENAME_INFORMATION = 10
 _DISPOSITION_INFORMATION = 13
+_WAIT_OBJECT_0 = 0
+_WAIT_ABANDONED = 0x80
+_WAIT_TIMEOUT = 0x102
 
 
 class UnsafeWindowsPath(Exception):
@@ -89,6 +93,12 @@ _kernel.GetVolumeInformationByHandleW.argtypes = [
     w.HANDLE, w.LPWSTR, w.DWORD, ct.c_void_p, ct.c_void_p, ct.c_void_p, w.LPWSTR, w.DWORD,
 ]
 _kernel.GetVolumeInformationByHandleW.restype = w.BOOL
+_kernel.CreateMutexW.argtypes = [ct.c_void_p, w.BOOL, w.LPCWSTR]
+_kernel.CreateMutexW.restype = w.HANDLE
+_kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+_kernel.WaitForSingleObject.restype = w.DWORD
+_kernel.ReleaseMutex.argtypes = [w.HANDLE]
+_kernel.ReleaseMutex.restype = w.BOOL
 _ntdll.NtCreateFile.argtypes = [
     ct.POINTER(w.HANDLE), w.DWORD, ct.POINTER(_ObjectAttributes), ct.POINTER(_IoStatus),
     ct.c_void_p, w.ULONG, w.ULONG, w.ULONG, w.ULONG, ct.c_void_p, w.ULONG,
@@ -104,6 +114,31 @@ _ntdll.RtlNtStatusToDosError.restype = w.ULONG
 
 def close_handle(handle):
     _kernel.CloseHandle(handle)
+
+
+@contextmanager
+def maintenance_mutex(archive_identity):
+    """Nonblocking archive lease across cooperating Windows processes."""
+    volume, file_id = archive_identity
+    name = f"Global\\LAVN-Retention-{volume:x}-{file_id:x}"
+    handle = _kernel.CreateMutexW(None, False, name)
+    if not handle:
+        raise ct.WinError(ct.get_last_error())
+    acquired = False
+    try:
+        result = _kernel.WaitForSingleObject(handle, 0)
+        if result == _WAIT_TIMEOUT:
+            yield False
+            return
+        if result not in (_WAIT_OBJECT_0, _WAIT_ABANDONED):
+            raise ct.WinError(ct.get_last_error())
+        acquired = True
+        # Abandoned owners leave their durable intents for regular recovery.
+        yield True
+    finally:
+        if acquired:
+            _kernel.ReleaseMutex(handle)
+        close_handle(handle)
 
 
 def open_drive(anchor):

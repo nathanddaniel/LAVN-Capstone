@@ -31,7 +31,7 @@ from live_recording_index import LiveRecordingIndex
 import recording
 from recording_catalog import CatalogBusy, QueryBudgetExceeded, RecordingCatalog
 from recording_decoder import verify_decoded_target
-from recording_index import RecordingIndex, ValidationState
+from recording_index import INDEX_ALLOWANCE, RecordingIndex, ValidationState
 import recording_http
 from recording_http import DevelopmentGrant, _Handler
 from recording_media import AuthorizationDecision, RecordingMediaAccess, SeekDomain, SeekRequest, plan_seek
@@ -74,7 +74,8 @@ class RelayConnection(socketserver.BaseRequestHandler):
             pass
 
 
-def run_test_service(root, first_port, second_port, budget, indexing=False, *, rtsp_userinfo="", observe_launch=None):
+def run_test_service(root, first_port, second_port, budget, indexing=False, *, rtsp_userinfo="", observe_launch=None,
+                     experimental_recovery=None):
     """Run the real supervisor with injected loopback cameras and a test control pipe."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     recording.SEGMENT_SECONDS = 2
@@ -163,7 +164,8 @@ def run_test_service(root, first_port, second_port, budget, indexing=False, *, r
             patch.object(recording.RecordingSession, "publish_next", simulate_write_failure), \
             patch.object(RecordingIndex, "register_publication", time_registration), \
             patch.object(RecordingIndex, "_probe", hold_first_recovery_probe):
-        return ingest_cameras.run_workers(FFMPEG, cameras, store=store, index_worker=index_worker)
+        return ingest_cameras.run_workers(FFMPEG, cameras, store=store, index_worker=index_worker,
+                                          experimental_recovery=experimental_recovery)
 
 
 @unittest.skipUnless(FFMPEG and FFPROBE and MEDIAMTX, "FFmpeg, FFprobe and MediaMTX must be on PATH")
@@ -239,11 +241,12 @@ class RecordingFaultTests(unittest.TestCase):
             f"{name}-publisher.log",
         )
 
-    def start_service(self, name, budget=20_000_000, *, indexing=False):
+    def start_service(self, name, budget=20_000_000, *, indexing=False, recovery_headroom=None):
         self.service_log = f"{name}.log"
         self.service = self.spawn(
             [sys.executable, "-B", str(Path(__file__).resolve()), "record", str(self.archive),
-             str(self.relay.server_address[1]), str(self.rtsp_port), str(budget), str(int(indexing))],
+             str(self.relay.server_address[1]), str(self.rtsp_port), str(budget), str(int(indexing)),
+             *([] if recovery_headroom is None else [str(recovery_headroom)])],
             self.service_log, control=True,
         )
 
@@ -663,6 +666,11 @@ class RecordingFaultTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 7 and sys.argv[1] == "record":
-        raise SystemExit(run_test_service(Path(sys.argv[2]), *map(int, sys.argv[3:])))
+    if len(sys.argv) in (7, 8) and sys.argv[1] == "record":
+        recovery = None
+        if len(sys.argv) == 8:
+            from retention_maintenance import ExperimentalBudgetRecovery
+
+            recovery = ExperimentalBudgetRecovery(int(sys.argv[7]), INDEX_ALLOWANCE + 2 * 1024 * 1024, 0.25)
+        raise SystemExit(run_test_service(Path(sys.argv[2]), *map(int, sys.argv[3:7]), experimental_recovery=recovery))
     unittest.main()

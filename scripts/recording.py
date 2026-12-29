@@ -116,7 +116,11 @@ def load_recording_config(config):
 
 
 class RecordingLimitReached(Exception):
-    """Leave this recorder paused until the next service start."""
+    """Pause this recorder when a storage limit is reached."""
+
+
+class CameraBudgetReached(RecordingLimitReached):
+    """The camera has exhausted its logical share of the recording budget."""
 
 
 def is_disk_full(error):
@@ -144,8 +148,10 @@ class RecordingStore:
         info = root.stat(follow_symlinks=False)
         if is_link(info) or (info.st_dev, info.st_ino) != self.root_identity:
             raise OSError("recording root changed")
-        if shutil.disk_usage(root).free <= self.config.min_free_bytes:
+        free = shutil.disk_usage(root).free
+        if free <= self.config.min_free_bytes:
             raise RecordingLimitReached("volume free-space floor reached")
+        return free
 
     def check_capacity(self, camera):
         self.check_volume()
@@ -153,7 +159,7 @@ class RecordingStore:
         # Reserve half for each of the two cameras. A busy or unreadable camera
         # directory cannot consume or prevent checks of the peer's allocation.
         if self.used_bytes(camera) >= self.config.max_bytes // 2:
-            raise RecordingLimitReached("camera recording byte budget reached")
+            raise CameraBudgetReached("camera recording byte budget reached")
 
     def used_bytes(self, directory):
         total = 0

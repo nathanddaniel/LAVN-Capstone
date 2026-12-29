@@ -45,6 +45,7 @@ class TestRetentionPolicy:
 
 
 class DeletionState(str, Enum):
+    PENDING = "pending"
     COMPLETED = "completed"
     ALREADY_COMPLETED = "already_completed"
     NO_INTENT = "no_intent"
@@ -58,6 +59,12 @@ class DeletionState(str, Enum):
     AMBIGUOUS = "ambiguous"
 
 
+class BusyReason(str, Enum):
+    READER_OR_RESERVATION = "reader_or_reservation"
+    SQLITE = "sqlite"
+    FILE_SHARING = "file_sharing"
+
+
 @dataclass(frozen=True)
 class DeletionResult:
     state: DeletionState
@@ -67,6 +74,14 @@ class DeletionResult:
     removed_logical_bytes: int = 0
     volume_free_before: int | None = None
     volume_free_after: int | None = None
+    busy_reason: BusyReason | None = None
+
+
+@dataclass(frozen=True)
+class JournalStatus:
+    state: DeletionState
+    pending: SegmentId | None = None
+    logical_bytes: int = 0
 
 
 class _Stop(Exception):
@@ -197,9 +212,9 @@ class _Progress:
     selected = moved = removed = 0
     quarantined = free_before = free_after = None
 
-    def result(self, state):
+    def result(self, state, busy_reason=None):
         return DeletionResult(state, self.selected, self.moved, self.quarantined, self.removed,
-                              self.free_before, self.free_after)
+                              self.free_before, self.free_after, busy_reason)
 
 
 class RecordingDeletion:
@@ -225,6 +240,40 @@ class RecordingDeletion:
         """Retry an explicitly named identity using its durable journal evidence."""
         return self._run(identity, None, policy, as_of, context)
 
+    def _inspect_journal(self, camera_id):
+        """Read a fixture journal under pinned directories without moving media."""
+        if camera_id not in self.index.camera_ids or camera_id not in self.catalog._camera_ids:
+            return JournalStatus(DeletionState.INELIGIBLE)
+        if os.name != "nt":
+            return JournalStatus(DeletionState.UNSUPPORTED)
+        try:
+            with self._camera_directories(camera_id) as (_, _, final, quarantine):
+                try:
+                    handle = native.open_child(_handle(quarantine), DELETION_JOURNAL, directory=False)
+                except FileNotFoundError:
+                    self._inventory(quarantine)
+                    return JournalStatus(DeletionState.NO_INTENT)
+                with _windows_fd(handle, directory=False) as (fd, info):
+                    if info.st_dev != self.location[0][0] or info.st_nlink != 1:
+                        raise _Unsafe
+                    intent, _, _, complete = _read_intent(fd)
+                    self._check_location(intent, final, quarantine)
+                    if intent.candidate.identity.camera_id != camera_id:
+                        raise _Stop(DeletionState.AMBIGUOUS)
+                    if complete:
+                        self._inventory(quarantine, DELETION_JOURNAL)
+                        return JournalStatus(DeletionState.ALREADY_COMPLETED)
+                    self._inventory(quarantine, DELETION_JOURNAL, intent.filename)
+                    return JournalStatus(DeletionState.PENDING, intent.candidate.identity,
+                                         intent.candidate.logical_bytes)
+        except _Stop as refusal:
+            return JournalStatus(refusal.state)
+        except (_Unsafe, native.UnsafeWindowsPath):
+            return JournalStatus(DeletionState.UNSAFE)
+        except OSError as error:
+            return JournalStatus(DeletionState.BUSY if getattr(error, "winerror", None) in (32, 33)
+                                 else DeletionState.UNAVAILABLE)
+
     def _checkpoint(self, name):
         """Fault injection boundary for disposable tests."""
 
@@ -249,7 +298,8 @@ class RecordingDeletion:
             return progress.result(DeletionState.UNSUPPORTED)
         with self.readers.reserve(identity) as acquired:
             if not acquired:
-                return progress.result(DeletionState.BUSY)
+                return progress.result(DeletionState.BUSY, BusyReason.READER_OR_RESERVATION)
+            busy_reason = None
             try:
                 state = self._execute(identity, candidate, policy, now, progress)
             except _Stop as refusal:
@@ -258,20 +308,26 @@ class RecordingDeletion:
                 state = DeletionState.UNSAFE
             except CatalogBusy:
                 state = DeletionState.BUSY
+                busy_reason = BusyReason.SQLITE
             except sqlite3.Error as error:
                 code = getattr(error, "sqlite_errorcode", 0) & 0xff
                 state = (DeletionState.BUSY if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
                          or str(error) in ("database is locked", "database table is locked")
                          else DeletionState.UNAVAILABLE)
+                if state is DeletionState.BUSY:
+                    busy_reason = BusyReason.SQLITE
             except OSError as error:
                 code = getattr(error, "winerror", None)
                 state = (DeletionState.BUSY if code in (32, 33) else DeletionState.AMBIGUOUS if code in (80, 183)
                          else DeletionState.UNAVAILABLE)
+                if state is DeletionState.BUSY:
+                    busy_reason = BusyReason.FILE_SHARING
             except (CatalogError, IndexSchemaError, ValueError):
                 state = DeletionState.UNAVAILABLE
-            return progress.result(state)
+            return progress.result(state, busy_reason)
 
-    def _execute(self, identity, candidate, policy, now, progress):
+    @contextmanager
+    def _camera_directories(self, camera_id):
         with ExitStack() as held:
             root = held.enter_context(_archive(self.catalog._root))
             if _key(root.info()) != self.location[0]:
@@ -279,9 +335,14 @@ class RecordingDeletion:
             if not native.is_ntfs(_handle(root)):
                 raise _Stop(DeletionState.UNSUPPORTED)
             volume = self.location[0][0]
-            camera = _required_directory(held, root, identity.camera_id, volume)
+            camera = _required_directory(held, root, camera_id, volume)
             final = _required_directory(held, camera, "finalized", volume)
             quarantine = _required_directory(held, camera, QUARANTINE_DIRECTORY, volume)
+            yield held, root, final, quarantine
+
+    def _execute(self, identity, candidate, policy, now, progress):
+        with self._camera_directories(identity.camera_id) as (held, root, final, quarantine):
+            volume = self.location[0][0]
             index = _required_directory(held, root, ".index", volume)
             db = native.open_child(_handle(index), self.index.database_path.name, directory=False,
                                    metadata_only=True, pin=True)

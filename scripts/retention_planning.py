@@ -659,6 +659,32 @@ def _inventory_page(db, camera, after):
     return tuple((_from_row(row), row) for row in db.execute(query, (*args, PAGE_SIZE)))
 
 
+def _expired_page(db, camera, cutoff, after, limit):
+    """Read one oldest-first page of potentially eligible finalized rows."""
+    query = (f"SELECT {_PAGE_COLUMNS} FROM recordings WHERE camera_id = ? AND validation_state = 'valid'"
+             " AND published_utc_us BETWEEN 1 AND ?")
+    args = (camera, cutoff)
+    if after is not None:
+        query += " AND (published_utc_us, session_id, segment_seq) > (?, ?, ?)"
+        args += after
+    query += " ORDER BY published_utc_us, session_id, segment_seq LIMIT ?"
+    return tuple((_from_row(row), row) for row in db.execute(query, (*args, limit)))
+
+
+def _finalized_candidate(record, row, directory, location, now, cutoff):
+    if _age_exclusion(record, now, cutoff) is not None:
+        return None
+    identity = record.segment_id
+    try:
+        info = _optional_stat(directory, identity.relative_path.rsplit("/", 1)[-1], location[0][0])
+    except _Unsafe:
+        return None
+    if _file_exclusion(record, row["file_snapshot"], info) is not None:
+        return None
+    return Candidate(identity, record.file.published_utc_us, info.st_size, file_snapshot(info),
+                     _index_version(row), location)
+
+
 class RetentionPlanner:
     """Inspect one explicitly configured archive. Plans are never deletion permits."""
 

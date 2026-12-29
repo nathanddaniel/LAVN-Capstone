@@ -12,7 +12,7 @@ from threading import Event, Lock, Thread
 from time import monotonic
 
 from camera_config import STREAMS, load_cameras, load_environment
-from recording import RecordingLimitReached, RecordingStore, is_disk_full, load_recording_config
+from recording import CameraBudgetReached, RecordingLimitReached, RecordingStore, is_disk_full, load_recording_config
 
 
 STARTUP_TIMEOUT = 10.0
@@ -213,7 +213,7 @@ def ingest_once(ffmpeg, camera, stop, *, session=None):
                 raise RecordingLimitReached("FFmpeg reported a full disk or quota")
 
 
-def supervise_camera(ffmpeg, camera, stop, *, store=None):
+def supervise_camera(ffmpeg, camera, stop, *, store=None, experimental_recovery=None):
     retry_delay = 1.0
     while not stop.is_set():
         try:
@@ -223,6 +223,12 @@ def supervise_camera(ffmpeg, camera, stop, *, store=None):
                 session = store.start_session(camera.name)
                 reason, stable = ingest_once(ffmpeg, camera, stop, session=session)
         except RecordingLimitReached as error:
+            if isinstance(error, CameraBudgetReached) and experimental_recovery is not None:
+                logging.warning("%s recording paused pending fresh capacity: %s", camera.name, error)
+                if experimental_recovery.wait_for_headroom(store, camera.name, stop):
+                    retry_delay = 1.0
+                    continue
+                return
             logging.warning("%s recording paused until restart: %s", camera.name, error)
             stop.wait()
             return
@@ -243,7 +249,7 @@ def supervise_camera(ffmpeg, camera, stop, *, store=None):
         retry_delay = min(retry_delay * 2, MAX_RETRY_DELAY)
 
 
-def run_workers(ffmpeg, cameras, *, store=None, index_worker=None):
+def run_workers(ffmpeg, cameras, *, store=None, index_worker=None, experimental_recovery=None):
     stop = Event()
     shutdown_requested = False
 
@@ -265,6 +271,8 @@ def run_workers(ffmpeg, cameras, *, store=None, index_worker=None):
             except (OSError, RuntimeError):
                 logging.warning("Recording index worker could not start; reconciliation is needed")
         worker_target = partial(supervise_camera, store=store) if store else supervise_camera
+        if store and experimental_recovery is not None:
+            worker_target = partial(worker_target, experimental_recovery=experimental_recovery)
         with ThreadPoolExecutor(max_workers=len(cameras)) as executor:
             workers = {}
             try:

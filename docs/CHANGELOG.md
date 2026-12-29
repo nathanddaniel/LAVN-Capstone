@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-29 — Schedule retention and recover camera budget in disposable Windows archives
+
+- **Files.** Added `scripts/retention_maintenance.py` and `tests/test_retention_maintenance.py`. Extended the existing planner, deletion component and Windows helper with bounded finalized selection, journal inspection, typed contention and an archive lease. Updated the recorder guard and supervision to support a fixture-only budget recovery hook.
+- **Decision.** Preserve the full inventory's completeness contract and select live candidates by publication age and current finalized-file evidence. Recover a camera's existing intent before selecting new work, rotate the first camera and back off on transient contention. Keep normal recorder and HTTP startup free of automatic maintenance.
+- **Evidence.** Mandatory native gate passed 19 of 21 tests, with two declared skips and no WinError 6. Full Windows regression passed 244 of 263 in 285.715 s with 19 skips. All focused and applicable live reruns passed with their declared skips. The 11-test opt-in scheduler run passed in 31.805 s. Both recorders kept indexing and HLS kept rendering while the scheduler removed 105,057 logical bytes and deferred an open reader. The pressured camera overshot its allocation by 87,457 B before pausing, then restarted in a fresh session after reclamation and two headroom checks. The peer kept its initial launch. Syntax and whitespace checks passed.
+- **Traceability.** RM-1 through RM-12 are recorded in the handoff. Overall PARTIAL PASS because observed writes can overshoot the capacity threshold and shared-floor behavior was simulated. Production age-policy approval, capture-UTC calibration, target storage and Raspberry Pi validation, safe POSIX deletion, power-loss durability, and formal STO-1 / VT-6 remain open.
+
 ### 2026-12-29 — Recoverably remove a selected recording from a disposable archive
 
 - **Files.** Added `scripts/recording_deletion.py` and disposable deletion and recovery tests. Extended the existing Windows helper with handle-based no-overwrite rename and removal. Added an archive-scoped managed-reader reservation in `scripts/recording_media.py`, mapped its busy outcome in the existing HTTP adapter, and extended `scripts/retention_planning.py` with index and quarantine evidence.
