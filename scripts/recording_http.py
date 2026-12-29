@@ -123,6 +123,7 @@ _ERRORS = {
     media.RecordingProvenanceUnavailable: (409, "recording_provenance_unavailable"),
     media.UnsafeMediaLocation: (409, "unsafe_recording_location"),
     media.MediaResourceLimit: (503, "media_busy"),
+    media.MediaDeletionReserved: (503, "media_busy"),
     catalog.CatalogBusy: (503, "catalog_busy"),
     media.MediaCatalogBusy: (503, "catalog_busy"),
     catalog.QueryBudgetExceeded: (503, "catalog_timeout"),

@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P2 Phase 2D Increment 1 adds a read-only archive inventory and provisional publication-age planner. The capacity guard still pauses recorders at their allocation or volume floor. The authorized Windows live and historical paths and the relay audit remain documented below. The WHEP wildcard UDP finding, production isolation, formal verification, and Raspberry Pi testing remain open.
+**Status.** P2 Phase 2D Increment 2 adds an explicit Windows NTFS deletion experiment over disposable archives. It revalidates individual candidates from the read-only planner, coordinates with managed playback, and journals the transition between quarantine and SQLite. The recording guard still pauses at its existing limits. Production retention, the final age policy, formal verification, and Raspberry Pi testing remain open.
 
 **Evidence:** Current behavior is based on the tracked source and tests. The live trial evidence comes from the reported run and ingestion logs. Offline findings come from the subsequent read-only FFprobe and FFmpeg inspection. Earlier VLC, probe, and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -23,6 +23,7 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 | [scripts/ingest_cameras.py](../scripts/ingest_cameras.py) | Runs one FFmpeg child per camera and copies the first video track to MP4 segments when enabled or to a null sink by default. Maintains frame-progress monitoring, camera-local retry and backoff, and bounded shutdown. |
 | [scripts/recording.py](../scripts/recording.py) | Validates recording settings, allocates separate camera sessions, checks the camera budget and shared free space, and publishes readable, closed H.264 MP4 segments. |
 | [scripts/retention_planning.py](../scripts/retention_planning.py), [tests/test_retention_planning.py](../tests/test_retention_planning.py) | Internal read-only archive accounting, bounded publication-age plans, and capacity estimates for STO-1 / VT-6. |
+| [scripts/recording_deletion.py](../scripts/recording_deletion.py), [tests/test_recording_deletion.py](../tests/test_recording_deletion.py) | Explicit Windows NTFS deletion experiment with fresh eligibility checks, managed-reader reservations, quarantine accounting and restart recovery. |
 | [scripts/recording_metadata.py](../scripts/recording_metadata.py) | Segment identities and durations, strict timing validation, independent manifest-row recovery, and server timing estimates. Live capture-time estimation remains pending. |
 | [scripts/recording_index.py](../scripts/recording_index.py) | Local SQLite catalog for both cameras, with trusted publication registration, inventory filters, timing updates, and offline and incremental reconciliation. |
 | [scripts/recording_catalog.py](../scripts/recording_catalog.py) | Separate SQLite v2 reader for identity browsing, session-relative matching, and bounded coverage inspection. |
@@ -58,6 +59,53 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and live and historical deployment, LAN access, automatic rolling retention, capture-UTC calibration, audio, inference, events, the integrated dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P2 Phase 2D Increment 2 recoverable recording deletion
+
+**Execution boundary and revalidation.** This internal component is called explicitly by disposable fixtures with a matching existing index and catalog, trusted authorization for the exact identity, an explicit UTC reference, and a test retention horizon. No startup, browser, recorder, CLI or scheduler calls it. The test age check inherits the planner's inclusive publication cutoff. Production interpretation of the blueprint's seven-day target and ±1-day tolerance remains unapproved. Capture estimates cannot substitute for missing publication evidence.
+
+The component holds the archive, finalized directory, pre-provisioned camera-local quarantine directory, index directory and database through verified NTFS handles. It verifies the candidate's full file snapshot against the live handle, the current indexed evidence against the same file, the archive and database identities, the full row fingerprint and fresh publication eligibility. It rechecks the row before persisting intent and immediately before the native move. The file must have one link and the canonical finalized name. Windows native handle and path timestamp conventions match the existing planner's creation/change handling. The intent also binds a streaming SHA-256 digest of the selected bytes to recovery, including a restart before a post-rename snapshot is available. Digest reads are limited to a single recording of at most 256 MiB, with a 1 MiB read buffer. The digest establishes continuity from intent, and metadata remains the evidence from publication and planning to the start of this operation.
+
+**Reader and writer coordination.** An in-process gate keyed by archive identity tracks both in-flight and opened managed media handles across access instances. A reservation protects one identity while other recordings remain openable. The existing per-instance two-open limit and Windows sharing restrictions still apply. Busy deletion and reader requests release their reservations or slots. This gate does not coordinate another process or privileged host activity. Windows rejects conflicting file handles in the native operation, and unverified backends, including POSIX for this increment, fail closed.
+
+The existing SQLite v2 table retains the canonical identity and metadata and changes only the matching `validation_state` to `missing`. The conditional write compares the complete expected row inside an immediate writer transaction. A missing row is accepted only when its full fingerprint equals the intended result. A second short writer transaction confirms the committed missing state and checks the original path before native removal. No SQLite transaction spans hashing or the quarantine rename. Catalog listing can briefly show the prior state between rename and commit. Managed opens are reserved during that interval and report unavailable media if an interruption left the old path absent. Reconciliation walks finalized paths, so it cannot rediscover the parked original.
+
+| Durable evidence | Transition and recovery rule |
+| --- | --- |
+| No intent | No media move has been authorized for this operation. Revalidate a new request before writing its intent. An orphaned quarantine entry blocks progress. |
+| Flushed intent | The journal binds the original row and file, destination UUID, directory identities and digest. Move only the current verified target by handle, using a relative destination and failing on collision. Recovery may resume an intact original or match a uniquely parked original. |
+| Parked snapshot | Recheck the quarantined file, original absence and exact index row. Commit the transition to missing. If interrupted after the commit, a matching missing-row fingerprint is sufficient to resume. |
+| Flushed indexed marker | Recheck the missing row and parked object before removal. If the object is absent on recovery and the missing row and empty original path agree, record completion. |
+| Flushed completion | A repeated request returns the recorded completion with zero newly removed bytes. A subsequent operation may retire the completed receipt. |
+
+The journal is a 4 KiB append-only file during one operation. Each camera retains one journal slot and at most one managed quarantine object. Unknown entries, two occupied names, incompatible rows, torn records or changed identities stop the operation and preserve the available media. Recovery never restores over an occupied original or removes a different file. The bounded completion receipt distinguishes the current intentional deletion from an ordinary missing row. An older row can remain missing after its receipt is retired. Fault injection and abrupt process termination establish the tested recovery behavior. Filesystem power-loss durability and administrator resistance remain unevaluated. [Microsoft handle-relative rename information](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information).
+
+**Capacity accounting.** A quarantine is kept under the same camera directory that the existing guard already counts. The inventory reports quarantine and journal bytes separately. The result distinguishes selected, moved, currently quarantined and newly removed logical bytes, with before and after free-volume observations when available. Moving a file leaves its logical bytes charged to the camera. Even removal does not prove that the same number of physical bytes became available. The existing pause rules and check cadence remain in effect.
+
+An additional disposable Python harness selected 131,072 logical bytes. It observed 131,072 camera bytes before the move, 131,837 while quarantined with its journal, and 786 after confirmed removal. The recovery call reported 131,072 removed logical bytes. Available volume space increased by 131,072 bytes in that sample. The matching values are a single volume observation and do not establish a reclaim guarantee.
+
+**Focused and interruption evidence.** On Windows with Python 3.12.2, `py -B -m unittest discover -s tests -p test_recording_deletion.py -v` passed 19 of 21 tests in 3.504 s. One skip was the separately enabled live check. Windows ordinary symlink creation was unavailable with error 1314. Junctions, hard links, root and database replacement, equal-size replacement, collisions, unavailable index evidence, and SQLite contention were exercised. The interruption cases covered before and after intent, directly after the native move, after its checkpoint, after SQLite commit, and after removal. A separately invoked Python subprocess exited abruptly immediately after the move and a new component completed recovery. A same-size edit with its modification time restored in that gap and a torn journal both preserved the quarantined data. A separate reconciliation run marked the expected row missing while the original remained parked, left the unrelated row unchanged, and allowed recovery to confirm the transition. A row change after intent also left the original in place.
+
+The focused managed-media command `py -B -m unittest discover -s tests -p test_recording_media.py -v` passed 22 of 23 tests in 1.453 s. The remaining case was POSIX-only. The focused retention command `py -B -m unittest discover -s tests -p test_retention_planning.py -v` passed 13 of 15 tests in 76.248 s, including a 40,320-file scan in 11.734 s. The initial deletion run had two assertions that assigned the fixture's original index offsets rather than changing them. The corrected negative tests changed the offsets and verified refusal. The first live run also exposed a generic unavailable result for an exclusive catalog read lock. The corrected mapping returns the typed busy result without creating an intent or moving a file.
+
+**Concurrent synthetic evidence.** With MediaMTX 1.23.0, FFmpeg/FFprobe 9.1, Node 24.22 and Chromium 159, set `LAVN_RUN_AUTHORIZED_LIVE=1` and `LAVN_RUN_DELETION_LIVE=1` and run `py -B -m unittest discover -s tests -p test_recording_deletion.py -v -k two_recorders`. The final test passed in 15.389 s on the Windows fixture. It selected structurally checked old MP4s before capture, observed the active planner withholding candidates, and explicitly revalidated the old target after capture began. A managed reader and an exclusive SQLite lock caused separate busy outcomes. During the 4.688 s observed deletion window both 1080p20 streams kept rendering, both recorders retained their launch counts, and each camera indexed two additional recordings. The target's 18,117 logical bytes were removed. Its historical path returned 404. The unrelated old recording and both cameras' current recordings returned valid 206 MP4 ranges. Active session directories and manifest prefixes survived, and the listed fixture sockets stayed on loopback.
+
+| ID | Windows development criterion | Result |
+| --- | --- | --- |
+| RD-1 | Fresh finalized identity and eligibility | **PASS.** Changed metadata and files, missing evidence, younger publication, future and contradictory timestamps were refused. |
+| RD-2 | Filesystem safety | **PASS for tested NTFS paths.** Verified no-overwrite relative rename, single-link and provenance checks, junction rejection and replacement refusal. Ordinary symlink creation was unavailable. |
+| RD-3 | Managed readers | **PASS.** Tested existing readers and in-flight opens, reserved targets, unrelated readers, and lease release after errors and interruption. |
+| RD-4 | Recoverable transitions | **PASS.** Restarted across the defined faults, including an actual abrupt process exit after rename. |
+| RD-5 | Ambiguous recovery | **PASS.** Preserved data on collisions, changes to the original or parked media, torn evidence and incompatible rows. |
+| RD-6 | Index consistency | **PASS.** Conditional transition to missing, bounded busy return, exact post-commit checks, repeated recovery and live-time refusal were verified. |
+| RD-7 | Capacity accounting | **PASS.** Quarantined files and journals stayed charged. Logical removal was reported only after the file was absent. |
+| RD-8 | Recording, indexing and playback isolation | **PASS for the disposable concurrent test.** Both recorder workers and both live feeds continued. Unrelated historical range delivery remained available. |
+| RD-9 | Existing regressions | **PASS.** The final full Windows suite passed with the existing catalog deadlines, capacity guard and historical playback checks intact. |
+| RD-10 | Explicit execution only | **PASS.** Disposable fixtures use an explicit authorized operation and test horizon. Existing service entry points do not invoke deletion. |
+
+**Full Windows regression.** `py -B -m unittest discover -s tests -v` passed 235 of 252 tests in 273.673 s with 17 declared skips. The 40,320-row catalog traversal passed in 1.843 s, the retention inventory repeated in 14.860 s, and historical Chromium playback passed its 401 and 206 checks. The existing capacity guard drill again observed a maximum 77,457-byte overshoot in the synthetic fixture. Syntax and whitespace checks passed.
+
+**Verdict.** RD-1 through RD-10 passed in the tested Windows NTFS development scope. Destructive support on POSIX and durability under filesystem or power loss remain unverified. Formal STO-1 / VT-6, the production age and protection policy, and Raspberry Pi validation remain open. The next increment should test bounded selection, scheduling and capacity-guard interaction on disposable archives, including the conditions under which a live inventory is complete enough to select a fresh candidate.
 
 ### P2 Phase 2D Increment 1 read-only storage retention planning
 
@@ -747,7 +795,7 @@ The tests used locally configured IP addresses and Tapo Camera Accounts. The cur
 
 ## 6. Current Repository State
 
-**Implementation baseline for this handoff.** The authorized live increment builds on the HLS comparison tracked in `2eae9a0`. Retrieval and live tests use temporary archives and synthetic records and feeds.
+**Implementation baseline for this handoff.** Phase 2D Increment 2 builds on the read-only planner tracked in `c57e6d6`. Deletion, retrieval and live tests use temporary archives and synthetic records and feeds.
 
 ```text
 LAVN/
@@ -771,6 +819,7 @@ LAVN/
     ingest_cameras.py
     recording.py
     retention_planning.py
+    recording_deletion.py
     recording_metadata.py
     recording_index.py
     live_recording_index.py
@@ -787,6 +836,7 @@ LAVN/
     test_ingest_cameras.py
     test_recording.py
     test_retention_planning.py
+    test_recording_deletion.py
     test_recording_faults.py
     test_recording_metadata.py
     test_recording_index.py
@@ -832,11 +882,11 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | Specify deletion coordination and index consistency in a disposable fixture. | Agree on the age policy, revalidate identity and eligibility at action time, coordinate publication and managed playback, and exercise crash and retry cases between filesystem and index transitions. |
+| 1 | Prototype bounded retention orchestration in disposable fixtures. | Define what constitutes a complete live observation, prove retry and backoff around index and reader contention, and check the interaction with the capacity guard before enabling scheduling or production deletion. |
 | 2 | Validate clock evidence and unknown-time policy for capture-UTC retrieval. | Verify live RTSP packet association across reordered video and reconnects before enabling capture-UTC queries. |
 | 3 | Deploy on the Raspberry Pi 5 and verify physical recovery. | Check camera profiles, ONVIF discovery, 1080p feasibility, and POSIX SIGTERM cleanup. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 4 | Verify retention capacity and relay isolation on the target. | Measure camera bitrate and usable Pi storage, bound or mitigate recording-budget overshoot, and verify least-privilege service identities, credential and archive permissions, argument exposure and listener reachability. |
 | 5 | Prototype the detector input separately from recording, then define the common model adapter. | Verify that the 5 fps default reaches 4–6 fps at the detection input under concurrent load. Check frame age and recording performance with a slow model. Compare primary sampling with the secondary source and test two compatible models. |
 | 6 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** Define a recoverable, bounded file and index transition using disposable fixtures before enabling any deletion. Raspberry Pi seek, decode, playback, live transport, and deployment isolation verification remain gated by power availability.
+**Next milestone.** Validate bounded automation and capacity-guard interaction with disposable archives after agreeing on the age and protection policy. Raspberry Pi seek, decode, playback, live transport, and deployment isolation verification remain gated by power availability.

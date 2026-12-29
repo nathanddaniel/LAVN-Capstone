@@ -5,6 +5,8 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
+from hashlib import sha256
+import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -38,6 +40,9 @@ _DATABASE = "recordings.sqlite3"
 _INDEX_FILES = frozenset({_DATABASE, *(_DATABASE + suffix for suffix in ("-journal", "-wal", "-shm")),
                           "reconcile.lock"})
 _PAGE_COLUMNS = ", ".join((*COLUMNS, "file_snapshot"))
+QUARANTINE_DIRECTORY = ".retention"
+DELETION_JOURNAL = "intent.log"
+_QUARANTINED_NAME = re.compile(r"[a-f0-9]{32}\.mp4")
 
 
 class Category(str, Enum):
@@ -49,6 +54,8 @@ class Category(str, Enum):
     UNKNOWN_STAGE = "unknown_staging"
     MANIFEST = "manifest"
     INDEX = "index"
+    QUARANTINED = "quarantined"
+    DELETION_JOURNAL = "deletion_journal"
     UNCLASSIFIED = "unclassified"
 
 
@@ -142,6 +149,8 @@ class Candidate:
     published_utc_us: int
     logical_bytes: int
     snapshot: tuple[int, int, int, int, int]
+    index_version: str | None = None
+    archive_location: tuple[tuple[int, int], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -272,10 +281,10 @@ class _Directory:
 
 
 @contextmanager
-def _windows_fd(handle, *, directory):
+def _windows_fd(handle, *, directory, writable=False):
     try:
         identity = windows.checked_identity(handle, directory=directory)
-        fd = windows.to_read_fd(handle)
+        fd = windows.to_read_fd(handle, writable=writable)
     except BaseException:
         windows.close_handle(handle)
         raise
@@ -388,6 +397,45 @@ def _pressure(limit, required, candidate_bytes, complete):
     return Pressure(limit, required, candidate_bytes, state)
 
 
+def _index_version(row, *, missing=False):
+    values = tuple("missing" if missing and name == "validation_state" else row[name]
+                   for name in (*COLUMNS, "file_snapshot"))
+    return sha256(json.dumps(values, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def _age_exclusion(record, now, cutoff):
+    publication = record.file.published_utc_us
+    if publication is None:
+        return Exclusion.PUBLICATION_UNKNOWN
+    if publication > now:
+        return Exclusion.PUBLICATION_FUTURE
+    if publication <= 0 or record.timing.issue is TimingIssue.CLOCK_JUMP:
+        return Exclusion.CLOCK_UNCERTAIN
+    if record.timing.end_utc_us is not None and record.timing.end_utc_us > publication:
+        return Exclusion.TIMESTAMP_CONFLICT
+    return Exclusion.TOO_YOUNG if publication > cutoff else None
+
+
+def _file_exclusion(record, raw, info):
+    if record.validation_state is ValidationState.MISSING or info is None:
+        return Exclusion.MISSING
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return Exclusion.UNSAFE
+    if record.validation_state is ValidationState.INVALID:
+        return Exclusion.INVALID
+    if record.validation_state is ValidationState.UNVERIFIED:
+        return Exclusion.UNVERIFIED
+    try:
+        snapshot = _snapshot(raw, record.file.size_bytes)
+    except RecordingProvenanceUnavailable:
+        return Exclusion.NO_SNAPSHOT
+    observed = file_snapshot(info)
+    # Python's Windows path stat can record creation time as ctime.
+    if os.name == "nt" and getattr(info, "st_birthtime_ns", None) == snapshot[-1]:
+        observed = (*observed[:-1], snapshot[-1])
+    return Exclusion.CHANGED if observed != snapshot else None
+
+
 class _Scan:
     def __init__(self, volume, cameras, active, cutoff, now, after, limit):
         self.volume = volume
@@ -489,6 +537,15 @@ class _Scan:
             else:
                 self.extra(directory, name, info, None)
 
+    def quarantine_storage(self, directory, camera):
+        for name, info in self.enumerate(directory):
+            if stat.S_ISREG(info.st_mode) and name == DELETION_JOURNAL:
+                self.count(camera, Category.DELETION_JOURNAL, info.st_size)
+            elif stat.S_ISREG(info.st_mode) and _QUARANTINED_NAME.fullmatch(name):
+                self.count(camera, Category.QUARANTINED, info.st_size)
+            else:
+                self.extra(directory, name, info, camera)
+
     def archive_camera(self, root, camera, reader, present):
         with ExitStack() as held:
             if not present and _optional_stat(root, camera, self.volume) is not None:
@@ -501,10 +558,16 @@ class _Scan:
             if directory is not None:
                 canonical = set()
                 for name, info in self.enumerate(directory):
-                    if name in (".staging", "finalized") and stat.S_ISDIR(info.st_mode):
+                    if name in (".staging", "finalized", QUARANTINE_DIRECTORY) and stat.S_ISDIR(info.st_mode):
                         canonical.add(name)
                     else:
                         self.extra(directory, name, info, camera)
+                if QUARANTINE_DIRECTORY in canonical:
+                    with _optional_directory(directory, QUARANTINE_DIRECTORY, self.volume) as quarantine:
+                        if quarantine is None:
+                            self.issues.add(Issue.CHANGED)
+                        else:
+                            self.quarantine_storage(quarantine, camera)
                 if ".staging" in canonical:
                     with _optional_directory(directory, ".staging", self.volume) as staging:
                         if staging is None:
@@ -543,16 +606,16 @@ class _Scan:
         while True:
             rows = reader._read(lambda db: _inventory_page(db, camera, after))
             self.pages += 1
-            for record, raw in rows:
+            for record, row in rows:
                 self.rows += 1
                 if self.rows > MAX_ENTRIES:
                     raise _Limit
-                self.record(record, raw, finalized)
+                self.record(record, row, finalized, reader._location)
             if len(rows) < PAGE_SIZE:
                 break
             after = rows[-1][0].segment_id.key()[1:]
 
-    def record(self, record, raw, directory):
+    def record(self, record, row, directory, location):
         identity = record.segment_id
         self.states[record.validation_state] += 1
         try:
@@ -567,7 +630,7 @@ class _Scan:
             return
         if info is not None and stat.S_ISREG(info.st_mode):
             self.count(identity.camera_id, Category.INDEXED_FINALIZED, info.st_size)
-        reason = self.ineligible(record, raw, info)
+        reason = _file_exclusion(record, row["file_snapshot"], info) or _age_exclusion(record, self.now, self.cutoff)
         if reason is not None:
             self.excluded[reason] += 1
             return
@@ -576,41 +639,10 @@ class _Scan:
         if self.after is not None and identity.key() <= self.after.key():
             return
         if len(self.candidates) < self.limit:
-            self.candidates.append(Candidate(identity, record.file.published_utc_us, info.st_size, file_snapshot(info)))
+            self.candidates.append(Candidate(identity, record.file.published_utc_us, info.st_size,
+                                             file_snapshot(info), _index_version(row), location))
         else:
             self.more = True
-
-    def ineligible(self, record, raw, info):
-        if record.validation_state is ValidationState.MISSING or info is None:
-            return Exclusion.MISSING
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            return Exclusion.UNSAFE
-        if record.validation_state is ValidationState.INVALID:
-            return Exclusion.INVALID
-        if record.validation_state is ValidationState.UNVERIFIED:
-            return Exclusion.UNVERIFIED
-        try:
-            snapshot = _snapshot(raw, record.file.size_bytes)
-        except RecordingProvenanceUnavailable:
-            return Exclusion.NO_SNAPSHOT
-        observed = file_snapshot(info)
-        # The index's path stat records Windows creation time in Python 3.12,
-        # while the descriptor stat reports actual change time. Match the
-        # same creation value when available, preserving all other fields.
-        if os.name == "nt" and getattr(info, "st_birthtime_ns", None) == snapshot[-1]:
-            observed = (*observed[:-1], snapshot[-1])
-        if observed != snapshot:
-            return Exclusion.CHANGED
-        publication = record.file.published_utc_us
-        if publication is None:
-            return Exclusion.PUBLICATION_UNKNOWN
-        if publication > self.now:
-            return Exclusion.PUBLICATION_FUTURE
-        if publication <= 0 or record.timing.issue is TimingIssue.CLOCK_JUMP:
-            return Exclusion.CLOCK_UNCERTAIN
-        if record.timing.end_utc_us is not None and record.timing.end_utc_us > publication:
-            return Exclusion.TIMESTAMP_CONFLICT
-        return Exclusion.TOO_YOUNG if publication > self.cutoff else None
 
     def usage(self, camera):
         return tuple(Usage(kind, self.files[camera][kind], self.bytes[camera][kind])
@@ -624,7 +656,7 @@ def _inventory_page(db, camera, after):
         query += " AND (session_id, segment_seq) > (?, ?)"
         args += after
     query += " ORDER BY session_id, segment_seq LIMIT ?"
-    return tuple((_from_row(row), row["file_snapshot"]) for row in db.execute(query, (*args, PAGE_SIZE)))
+    return tuple((_from_row(row), row) for row in db.execute(query, (*args, PAGE_SIZE)))
 
 
 class RetentionPlanner:
@@ -723,7 +755,8 @@ class RetentionPlanner:
                         result.append(None)
                         continue
                     group = [file_snapshot(directory.info())]
-                    children = sorted(_INDEX_FILES) if name == ".index" else (".staging", "finalized")
+                    children = (sorted(_INDEX_FILES) if name == ".index"
+                                else (".staging", "finalized", QUARANTINE_DIRECTORY))
                     for child in children:
                         info = _optional_stat(directory, child, scan.volume)
                         group.append(None if info is None else file_snapshot(info))

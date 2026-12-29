@@ -12,10 +12,13 @@ _SHARE_WRITE = 2
 _SHARE_DELETE = 4
 _READ_ATTRIBUTES = 0x80
 _READ_DATA_OR_LIST_DIRECTORY = 1
+_WRITE_DATA = 2
+_DELETE = 0x10000
 _SYNCHRONIZE = 0x100000
 _READ = _READ_ATTRIBUTES | _READ_DATA_OR_LIST_DIRECTORY | _SYNCHRONIZE
 _OPEN_EXISTING = 3
 _FILE_OPEN = 1
+_FILE_CREATE = 2
 _OPEN_REPARSE_POINT = 0x00200000
 _BACKUP_SEMANTICS = 0x02000000
 _SYNCHRONOUS_IO_NONALERT = 0x20
@@ -27,6 +30,8 @@ _FILE_ID_INFO = 18
 _FILE_TYPE_DISK = 1
 _INVALID_HANDLE = ct.c_void_p(-1).value
 _NO_MORE_FILES = 18
+_RENAME_INFORMATION = 10
+_DISPOSITION_INFORMATION = 13
 
 
 class UnsafeWindowsPath(Exception):
@@ -63,6 +68,11 @@ class _DirectoryEntry(ct.Structure):
                 ("file_id", ct.c_int64), ("name", w.WCHAR)]
 
 
+class _Rename(ct.Structure):
+    _fields_ = [("replace", w.ULONG), ("directory", w.HANDLE),
+                ("name_length", w.ULONG), ("name", w.WCHAR)]
+
+
 _kernel = ct.WinDLL("kernel32", use_last_error=True)
 _ntdll = ct.WinDLL("ntdll")
 _kernel.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ct.c_void_p, w.DWORD, w.DWORD, w.HANDLE]
@@ -75,11 +85,19 @@ _kernel.GetFileInformationByHandleEx.argtypes = [w.HANDLE, ct.c_int, ct.c_void_p
 _kernel.GetFileInformationByHandleEx.restype = w.BOOL
 _kernel.CloseHandle.argtypes = [w.HANDLE]
 _kernel.CloseHandle.restype = w.BOOL
+_kernel.GetVolumeInformationByHandleW.argtypes = [
+    w.HANDLE, w.LPWSTR, w.DWORD, ct.c_void_p, ct.c_void_p, ct.c_void_p, w.LPWSTR, w.DWORD,
+]
+_kernel.GetVolumeInformationByHandleW.restype = w.BOOL
 _ntdll.NtCreateFile.argtypes = [
     ct.POINTER(w.HANDLE), w.DWORD, ct.POINTER(_ObjectAttributes), ct.POINTER(_IoStatus),
     ct.c_void_p, w.ULONG, w.ULONG, w.ULONG, w.ULONG, ct.c_void_p, w.ULONG,
 ]
 _ntdll.NtCreateFile.restype = w.LONG
+_ntdll.NtSetInformationFile.argtypes = [
+    w.HANDLE, ct.POINTER(_IoStatus), ct.c_void_p, w.ULONG, w.ULONG,
+]
+_ntdll.NtSetInformationFile.restype = w.LONG
 _ntdll.RtlNtStatusToDosError.argtypes = [w.LONG]
 _ntdll.RtlNtStatusToDosError.restype = w.ULONG
 
@@ -99,28 +117,72 @@ def open_drive(anchor):
     return handle
 
 
-def open_child(parent, name, *, directory, metadata_only=False):
+def _check_name(name):
     if name in ("", ".", "..") or any(character in name for character in "\\/\0:"):
         raise UnsafeWindowsPath
+
+
+def _open_relative(parent, name, access, share, disposition):
+    _check_name(name)
     buffer = ct.create_unicode_buffer(name)
     size = len(name.encode("utf-16-le"))
     text = _UnicodeString(size, size + 2, ct.cast(buffer, w.LPWSTR))
     obj = _ObjectAttributes(ct.sizeof(_ObjectAttributes), parent, ct.pointer(text), _CASE_INSENSITIVE)
     ios = _IoStatus()
     handle = w.HANDLE()
-    share = _SHARE_READ | (_SHARE_WRITE if directory else 0)
-    access = _READ
-    if metadata_only:
-        share = _SHARE_READ | _SHARE_WRITE | _SHARE_DELETE
-        access = _READ_ATTRIBUTES | _SYNCHRONIZE
     # One component relative to the held parent. Open reparse objects themselves
     # so the caller can reject their attributes on the actual returned handle.
     result = _ntdll.NtCreateFile(ct.byref(handle), access, ct.byref(obj), ct.byref(ios), None,
-                                 0, share, _FILE_OPEN, _OPEN_REPARSE_POINT | _SYNCHRONOUS_IO_NONALERT,
+                                 0, share, disposition, _OPEN_REPARSE_POINT | _SYNCHRONOUS_IO_NONALERT,
                                  None, 0)
     if result < 0:
         raise ct.WinError(_ntdll.RtlNtStatusToDosError(result))
     return handle.value
+
+
+def open_child(parent, name, *, directory, metadata_only=False, pin=False):
+    share = _SHARE_READ | (_SHARE_WRITE if directory else 0)
+    access = _READ
+    if metadata_only:
+        share = _SHARE_READ | _SHARE_WRITE | (0 if pin else _SHARE_DELETE)
+        access = _READ_ATTRIBUTES | _SYNCHRONIZE
+    return _open_relative(parent, name, access, share, _FILE_OPEN)
+
+
+def open_maintenance_file(parent, name, *, journal=False, create=False):
+    """Open the actual object without sharing write or delete access."""
+    access = _READ | _DELETE | (_WRITE_DATA if journal else 0)
+    return _open_relative(parent, name, access, _SHARE_READ, _FILE_CREATE if create else _FILE_OPEN)
+
+
+def is_ntfs(handle):
+    filesystem = ct.create_unicode_buffer(32)
+    if not _kernel.GetVolumeInformationByHandleW(handle, None, 0, None, None, None, filesystem, len(filesystem)):
+        raise ct.WinError(ct.get_last_error())
+    return filesystem.value == "NTFS"
+
+
+def _set_information(handle, information, size, kind):
+    ios = _IoStatus()
+    result = _ntdll.NtSetInformationFile(handle, ct.byref(ios), information, size, kind)
+    if result < 0:
+        raise ct.WinError(_ntdll.RtlNtStatusToDosError(result))
+
+
+def rename_to_directory(handle, destination, name):
+    _check_name(name)
+    encoded = name.encode("utf-16-le")
+    data = ct.create_string_buffer(ct.sizeof(_Rename) + len(encoded))
+    info = _Rename.from_buffer(data)
+    info.directory = destination
+    info.name_length = len(encoded)
+    ct.memmove(ct.addressof(data) + _Rename.name.offset, encoded, len(encoded))
+    _set_information(handle, data, len(data), _RENAME_INFORMATION)
+
+
+def remove_on_close(handle):
+    disposition = ct.c_ubyte(1)
+    _set_information(handle, ct.byref(disposition), ct.sizeof(disposition), _DISPOSITION_INFORMATION)
 
 
 def checked_identity(handle, *, directory):
@@ -166,6 +228,7 @@ def directory_names(handle):
         raise ct.WinError(error)
 
 
-def to_read_fd(handle):
-    """Transfer ownership to a non-inheritable read-only CRT descriptor."""
-    return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+def to_read_fd(handle, *, writable=False):
+    """Transfer ownership to a non-inheritable CRT descriptor."""
+    access = os.O_RDWR if writable else os.O_RDONLY
+    return msvcrt.open_osfhandle(handle, access | os.O_BINARY | os.O_NOINHERIT)

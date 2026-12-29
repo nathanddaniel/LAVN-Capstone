@@ -98,6 +98,10 @@ class MediaResourceLimit(MediaAccessError):
     """The service has reached its simultaneous media handle limit."""
 
 
+class MediaDeletionReserved(MediaAccessError):
+    """Maintenance has reserved this recording."""
+
+
 class MediaHandleClosed(MediaAccessError):
     """The recording handle is closed."""
 
@@ -382,6 +386,53 @@ def _open_anchored(directories, name, held):
     return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
 
 
+class _ArchiveReaders:
+    def __init__(self):
+        self.lock = Lock()
+        self.readers = {}
+        self.reserved = None
+
+    def admit(self, identity):
+        with self.lock:
+            if self.reserved == identity:
+                raise MediaDeletionReserved(MediaDeletionReserved.__doc__)
+            self.readers[identity] = self.readers.get(identity, 0) + 1
+
+    def release(self, identity):
+        with self.lock:
+            count = self.readers[identity] - 1
+            if count:
+                self.readers[identity] = count
+            else:
+                del self.readers[identity]
+
+    @contextmanager
+    def reserve(self, identity):
+        with self.lock:
+            acquired = self.reserved is None and identity not in self.readers
+            if acquired:
+                self.reserved = identity
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                with self.lock:
+                    self.reserved = None
+
+
+_archives_lock = Lock()
+_archives = weakref.WeakValueDictionary()
+
+
+def _archive_readers(root_identity):
+    with _archives_lock:
+        gate = _archives.get(root_identity)
+        if gate is None:
+            gate = _ArchiveReaders()
+            _archives[root_identity] = gate
+        return gate
+
+
 class RecordingMediaAccess:
     """Share one service per catalog with a trusted, host-injected policy."""
 
@@ -389,6 +440,7 @@ class RecordingMediaAccess:
         self._catalog = catalog
         self._authorize = authorize
         self._slots = BoundedSemaphore(MAX_OPEN_RECORDINGS)
+        self._readers = _archive_readers(catalog._location[0])
 
     def _authorize_read(self, identity, context):
         if context is None or self._authorize is None:
@@ -417,7 +469,16 @@ class RecordingMediaAccess:
             raise MediaResourceLimit(MediaResourceLimit.__doc__)
         stream = None
         transferred = False
+        admitted = False
+
+        def release():
+            if admitted:
+                self._readers.release(identity)
+            self._slots.release()
+
         try:
+            self._readers.admit(identity)
+            admitted = True
             entry, snapshot, size = self._catalog._lookup_media(identity)
             if entry is None:
                 raise RecordingNotIndexed(RecordingNotIndexed.__doc__)
@@ -463,7 +524,7 @@ class RecordingMediaAccess:
                     raise RecordingChanged(RecordingChanged.__doc__)
             descriptor = MediaDescriptor(identity, entry.media, entry.duration_us, entry.validation,
                                          entry.capture, entry.published_utc_us)
-            handle = OpenedRecording(descriptor, stream, self._slots.release, opened, _verified=_VERIFIED_MEDIA)
+            handle = OpenedRecording(descriptor, stream, release, opened, _verified=_VERIFIED_MEDIA)
             transferred = True
             return handle
         except CatalogError as error:
@@ -488,4 +549,4 @@ class RecordingMediaAccess:
                 except Exception as error:
                     _log.error("Recording media cleanup failed (%s)", type(error).__name__)
                 finally:
-                    self._slots.release()
+                    release()

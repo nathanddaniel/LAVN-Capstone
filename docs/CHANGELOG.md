@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-29 — Recoverably remove a selected recording from a disposable archive
+
+- **Files.** Added `scripts/recording_deletion.py` and disposable deletion and recovery tests. Extended the existing Windows helper with handle-based no-overwrite rename and removal. Added an archive-scoped managed-reader reservation in `scripts/recording_media.py`, mapped its busy outcome in the existing HTTP adapter, and extended `scripts/retention_planning.py` with index and quarantine evidence.
+- **Decision.** Revalidate the authorized target and its publication age before journaling and moving it. Use one bounded journal slot per camera and a same-volume quarantine. Conditionally mark the exact v2 row missing before removing the verified file. Preserve parked media when recovery is ambiguous. No service entry point enables deletion.
+- **Verification.** RD-1 through RD-10 passed in the Windows NTFS fixture. Focused deletion passed 19 of 21 tests, including abrupt-process recovery. Media and retention checks passed with platform skips. The separately enabled two-recorder and browser test passed in 15.389 s, preserving unrelated historical access and continued indexing. The final full suite passed 235 of 252 tests in 273.673 s with 17 declared skips. Syntax and whitespace checks passed.
+- **Traceability.** STO-1 / VT-6 remain open. The existing pause guard still counts parked media and the journal. Prototype bounded live selection, retry and capacity-guard interaction on disposable archives before enabling automation. Production age semantics, power-loss durability and Raspberry Pi verification remain deferred.
+
 ### 2026-12-29 — Plan recording retention and capacity without modifying the archive
 
 - **Files.** Added `scripts/retention_planning.py` and focused and opt-in tests in `tests/test_retention_planning.py`. Extended the Windows native helper with handle-relative directory enumeration and metadata opens. Updated the handoff with the inventory and capacity contracts.
