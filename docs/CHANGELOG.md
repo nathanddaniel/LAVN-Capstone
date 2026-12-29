@@ -9,6 +9,14 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-28 — Isolate Chromium socket activity and compare low-latency HLS
+
+- **Files.** Added the disposable page in `experiments/live_hls/` and comparison harness in `tests/test_live_transport_comparison.py`. Updated the development handoff.
+- **Decision.** Keep the WHEP experiment and strict socket assertion intact. Compare Chromium controls and HLS using classified process socket snapshots. Use the installed MediaMTX hls.js asset and compressed synthetic RTSP feeds in the HLS experiment. Record first rendered frames separately from content age.
+- **Feasibility.** PASS for the Windows loopback comparison, LC-1 through LC-10. All ten warm HLS trials rendered both feeds within 5 s, with a 0.349 s median and a 4.746 s maximum. The first trial started the on-demand muxers. Each camera added 31 valid indexed recordings with and without live viewing. Both changed source markers rendered within 4.21 s of publisher relaunch. The HLS socket snapshots were clear. Chromium opened six wildcard network-service UDP sockets only during the WHEP control and closed them after peer shutdown. WHEP LV-8 remains failed.
+- **Verification.** Windows regression passed 196 of 206 tests with ten declared skips. All six comparison tests passed with opt-in enabled. The pre-encode host-clock marker corrected a startup-origin error in the initial WHEP freshness measurement. JavaScript syntax and tracked and new-file whitespace checks passed.
+- **Traceability and follow-up.** Prefer low-latency HLS provisionally. Retain SYS-5 / VT-9 and NET-3 / VT-2 thresholds. Prototype camera-scoped HLS request authorization next. Physical-camera NET-1 transport testing, production SEC-2 / VT-8, and Raspberry Pi verification remain open.
+
 ### 2026-12-28 — Measure synthetic concurrent live viewing over loopback WHEP
 
 - **Files.** Added the disposable page and DevTools bridge in `experiments/live_loopback/` and its opt-in Windows harness in `tests/test_live_loopback.py`. Synchronized the existing historical browser test with its initial sign-in reset and updated the development handoff.

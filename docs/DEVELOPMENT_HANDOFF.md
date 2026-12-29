@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P2 Phase 2C Increment 3A demonstrated two synthetic H.264 live feeds over Windows loopback WHEP while the recorders and SQLite index ran. This is a partial pass because Chromium opened auxiliary UDP sockets outside loopback. The authorized historical recording browser remains the implemented playback path. Raspberry Pi verification is deferred until the power supply is available. Deployment, production live authorization, and formal verification remain open.
+**Status.** P2 Phase 2C Increment 3A.1 demonstrated two synthetic H.264 feeds over low-latency HLS while the Windows recorders, SQLite index, and authorized historical HTTP playback remained available. Low-latency HLS is the preferred provisional live transport for the tested browser. The earlier WHEP experiment failed the strict socket audit because Chromium opened wildcard UDP sockets during peer use. Deployment, production live authorization, and formal verification remain open. Raspberry Pi verification is deferred until the power supply is available.
 
 **Evidence:** Current behavior is based on the tracked source and tests. The live trial evidence comes from the reported run and ingestion logs. Offline findings come from the subsequent read-only FFprobe and FFmpeg inspection. Earlier VLC, probe, and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -40,6 +40,7 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 | [tests/test_recording_packet_seek.py](../tests/test_recording_packet_seek.py) | Deterministic timing and error cases, generated H.264 packet and anchor checks, and disposable handle and subprocess tests. |
 | [tests/test_recording_decoder.py](../tests/test_recording_decoder.py) | Exact decoded target checks against continuous decode, including stream-copy segments, and subprocess and ownership regressions. |
 | [tests/test_recording_http.py](../tests/test_recording_http.py), [tests/recording_http_browser.mjs](../tests/recording_http_browser.mjs) | Disposable HTTP security, range, ownership, and optional Chromium DevTools playback tests. |
+| [experiments/live_loopback/](../experiments/live_loopback/), [experiments/live_hls/](../experiments/live_hls/), [tests/test_live_transport_comparison.py](../tests/test_live_transport_comparison.py) | Disposable synthetic live viewers and opt-in Windows measurements for WHEP and low-latency HLS, including the strict socket boundary. |
 | [README.md](../README.md), [.env.example](../.env.example), [.gitignore](../.gitignore), [requirements.txt](../requirements.txt) | Run instructions, tests and traceability; variable-name template with no camera credentials; exclusions for the private environment file, virtual environment, caches and recordings; dependency pin range `python-dotenv>=1.0,<2`. |
 
 **Camera-local recovery.** FFmpeg reports progress about every 0.5 s and Python polls every 0.25 s. The watchdog allows 10 s for initial progress and 4 s without progress after startup. A child launch failure, child exit, progress reader startup or pipe failure, or watchdog timeout retries only the affected camera. Retry delays are 1, 2, 4, then 5 s, with a reset to 1 s after an attempt with at least 10 s of advancing video. Healthy workers report advancing frame counts every 30 s.
@@ -53,6 +54,94 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and playback, LAN deployment, live streaming, seven-day retention, capture-UTC calibration, audio, inference, events, the dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P2 Phase 2C Increment 3A.1 browser socket controls and low-latency HLS
+
+**Boundary controls.** On Windows, the comparison harness used Chrome 159.0.8154.113 with disposable profiles and the WHEP experiment's launch settings. Four process/browser control cases covered blank, static, authorized historical MP4 playback, and WHEP. Windows `netstat -ano` snapshots were filtered to experiment PIDs and classified without recording interface addresses. CIM process metadata identified Chromium's network service. The control sequence sampled startup and idle, a first rendered frame and ongoing playback for media, and post-close state. This sampled bound endpoints and established TCP endpoints. UDP remote endpoints were unreported by `netstat`. No packet capture was taken.
+
+| Control | Before initialization | First frame or load | Sustained / idle | After player closure |
+| --- | --- | --- | --- | --- |
+| Chromium blank | 0 non-loopback binds | — | 0 | — |
+| Loopback static page | — | 0 | 0 | — |
+| Authorized disposable historical MP4 | 0 | 0 | 0 | 0 |
+| Two WHEP peers | 0 | 6 wildcard UDP binds | 6 wildcard UDP binds | 0 at both checks |
+
+All observed non-loopback UDP binds in the controls belonged to Chromium's network service and occurred while WHEP was active. The MediaMTX relay TCP listeners and negotiated WHEP candidate pairs were loopback. Socket creation alone provides no evidence that media crossed the host boundary. The original LV-8 assertion remains in the opt-in WHEP suite and still fails on this build.
+
+**HLS runtime and configuration.** The separate low-latency HLS experiment pins RTSP/TCP, the HLS HTTP listener, the viewer, and DevTools to IPv4 loopback. MediaMTX 1.23.0 disables WebRTC, RTMP, SRT, MoQ, and administrative services for this run. Its installed runtime serves hls.js 1.7.5 locally. The fixture uses that asset in memory and adds no package to LAVN. Chromium verified Media Source Extensions support and rendered through hls.js. The configuration uses on-demand muxers, seven in-memory fMP4 segments, a one-second segment target, 200 ms parts, and ten-second idle muxer cleanup. The pilot playlist advertised blocking reload, a 0.5 s part hold-back, and a 200 ms part target. IDR cadence constrains segment boundaries, and one frame falls every 50 ms in this input. The player requests a 1.5 s live sync target and bounds back buffering and reconnect retries. Browser buffer and relay target settings are distinct from measured content age. [MediaMTX HLS configuration](https://mediamtx.org/docs/references/configuration-file), [hls.js Apache 2.0 license](https://github.com/video-dev/hls.js/blob/master/LICENSE).
+
+**Fixture and measurement.** The two HLS sources retain the WHEP fixture's 1920 × 1080, 20 fps, constrained-baseline H.264, 2 Mbit/s setting, one-second GOP, and zero B-frames. Both comparison sources paint the host clock into synthetic frames before encoding using a 100 ms Gray-coded time marker. Frame callbacks measure first rendering from page navigation. Live-age samples compare the marker in the decoded frame with the same host clock at browser sampling time. Quantization limits precision to 100 ms, and sampling adds an unmeasured compositor delay. The proxy measures synthetic pre-encode-to-view age and establishes no physical capture UTC. A preliminary calculation from source PTS and publisher launch time yielded negative WHEP values and was superseded by the shared-clock method. The short WHEP freshness control uses the original WHEP browser and transport logic.
+
+**Reproduction.** Set `LAVN_TEST_BROWSER` to the installed Chromium binary and `LAVN_RUN_COMPARE=1`; make MediaMTX, FFmpeg/FFprobe and Node available on PATH. Run `py -B -m unittest discover -s tests -p test_live_transport_comparison.py -v`. The baseline controls can be selected with `-k network_baselines`. Use `LAVN_RUN_COMPARE=0` and `LAVN_RUN_LIVE=0` for the standard Windows regression. The comparison creates only disposable fixtures.
+
+**HLS warm startup.** Both publishers and recorders were already running. Each trial created new browser players and unloaded them afterward. The first viewer also started the on-demand muxers. The subsequent viewers reused the still-hot relay muxers. Rendered dimensions were 1920 × 1080 in each trial. First-frame times are relative to viewer navigation, in milliseconds. FPS is a short compositor-counter sample after both streams appeared.
+
+| Trial | Camera 1 | Camera 2 | Both | Presented fps 1 / 2 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 4,630 | 4,746 | 4,746 | 20.62 / 20.62 |
+| 2 | 266 | 333 | 333 | 20.63 / 21.29 |
+| 3 | 261 | 344 | 344 | 21.30 / 21.30 |
+| 4 | 254 | 320 | 320 | 20.63 / 20.63 |
+| 5 | 284 | 284 | 284 | 21.28 / 19.95 |
+| 6 | 356 | 256 | 356 | 20.62 / 20.62 |
+| 7 | 273 | 390 | 390 | 20.63 / 20.63 |
+| 8 | 388 | 288 | 388 | 20.63 / 20.63 |
+| 9 | 269 | 353 | 353 | 20.63 / 20.63 |
+| 10 | 263 | 313 | 313 | 20.64 / 20.64 |
+| Min / median / max | 254 / 271 / 4,630 | 256 / 326.5 / 4,746 | 284 / 348.5 / 4,746 | — |
+
+All ten met the five-second feasibility target. The first viewer paid the on-demand muxer startup cost. The subsequent viewers could consume already generated parts. These startup times are separate from the measured age of the content in those parts.
+
+**HLS cold startup.** Each trial used a fresh relay, profile, and pair of publishers. The viewer opened before either publisher. All startup values are milliseconds. The video was 1920 × 1080 on every trial. Short compositor FPS samples use the same post-first-frame method as the warm trials.
+
+| Trial | Relay ready | Viewer to publisher launch | Relay announced 1 / 2 after launch | First render 1 / 2 / both | Presented fps 1 / 2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 281 | 146 | 157 / 162 | 4,492 / 4,359 / 4,492 | 20.63 / 21.30 |
+| 2 | 282 | 204 | 142 / 197 | 4,428 / 4,511 / 4,511 | 20.63 / 21.30 |
+| 3 | 266 | 180 | 239 / 302 | 4,436 / 4,436 / 4,436 | 21.30 / 20.63 |
+
+Camera 1 first render min / median / max was 4,428 / 4,436 / 4,492 ms. Camera 2 was 4,359 / 4,436 / 4,511 ms. Both feeds were visible in 4,436 / 4,492 / 4,511 ms. Prior WHEP startup min / median / max for both feeds was 848 / 896 / 3,183 ms warm and 2,156 / 2,321 / 3,564 ms cold. The warm HLS median reflects reusable muxers, and the cold cases include creating them.
+
+**Sustained HLS and isolation.** Chromium presented 20.06 and 20.11 fps for 60.02 s. Each recorder added 31 valid indexed MP4s in both nominal 60 s windows and kept the same process launch count. Inventory sampling has two-second segment granularity and includes measurement overhead. Historical range delivery used the second historical media slot while a handle occupied the first. SQLite accepted a brief exclusive lock while both HLS players were active. The relay kept one upstream publisher per source. Chromium's playback page reported 626 blocking-reload requests and 650 part requests, all resource requests to IPv4 loopback.
+
+**Freshness and buffering.** From ten HLS samples the pre-encode-to-view age was 1,626 / 1,654 / 1,957 ms on camera 1 and 1,578 / 1,653 / 1,975 ms on camera 2 (minimum / median / maximum). Browser buffered-ahead readings were 1,351–1,797 ms across both videos. In six WHEP samples, the same clock method gave 87 / 121 / 157 ms and 69 / 118 / 160 ms. The WHEP media element reported zero buffered-ahead time, which does not measure WebRTC's internal jitter buffer. Fast starts on an already-hot HLS muxer can still show roughly 1.65 s old content.
+
+**Independent HLS recovery.** Each outage had a newly colored restored source. Time to announce, render and index is measured from replacement publisher launch. Each recovered recorder added two valid finalized MP4s in one new session before the other publisher was stopped.
+
+| Interrupted feed | Outage detected | Source down | Relay announced | First changed frame | Two valid indexed clips | Peer frames / max sampled age |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Camera 1 | 3,017 ms | 5,128 ms | 89 ms | 4,208 ms | 7,831 ms | 182 / 94 ms |
+| Camera 2 | 3,015 ms | 5,088 ms | 90 ms | 4,201 ms | 7,805 ms | 175 / 94 ms |
+
+The unaffected recorders kept their launch counts, and the unaffected HLS videos kept presenting during each interruption. Both recovery times met the 30 s threshold. The earlier WHEP independent drills reached new frames in 1.673 and 1.607 s, and new indexed clips in 8.906 and 8.803 s. Closing HLS unloaded both players. Both idle muxers closed, all six tracked root processes exited, and all four listener ports closed. The bounded snapshots found no non-loopback HLS binds before playing, at first frames, during sustained playback, or after the players closed.
+
+**Windows resource observations.** The host uses an AMD Ryzen 5 7520U with eight logical CPUs, Python 3.12, FFmpeg/FFprobe 9.1, MediaMTX 1.23.0, Chrome 159.0.8154.113, and Node 24.22.0. Instrumented HLS windows for recording only, ten viewer cycles, and sustained viewing spanned 60.92 s, 27.47 s, and 61.00 s respectively.
+
+| Windows sample | Relay CPU / MiB / handles | Recorder group CPU / MiB / handles | Chrome CPU / MiB / handles | Aggregate CPU / MiB / handles |
+| --- | --- | --- | --- | --- |
+| HLS study recording only | 1.9% / 38.6 / 181 | 3.8% / 94.4 / 972 | 0.7% / 420.0 / 4,269 | 50.9% / 702.1 / 6,208 |
+| HLS after ten viewer cycles | 6.0% / 56.5 / 183 | 4.9% / 94.2 / 975 | 38.0% / 1,303.4 / 6,588 | 104.1% / 1,603.2 / 8,532 |
+| HLS with recording | 4.3% / 57.3 / 193 | 4.5% / 94.2 / 971 | 27.4% / 1,204.2 / 6,729 | 86.8% / 1,504.9 / 8,679 |
+| Prior WHEP with recording | 4.0% / 56.1 / 258 | 4.1% / 93.6 / 988 | 15.0% / 698.4 / 4,612 | 65.2% / 997.1 / 6,641 |
+
+CPU is percent of one logical CPU and uses surviving-process CPU-time deltas. Working sets are summed and can double-count shared pages. Aggregate process counts were 15 when idle and 21 in the active HLS samples. Chrome process counts were eight when idle and 14 when active, versus eight in the prior WHEP sustained sample. The two publishers used 25.4% and 25.2% of one logical CPU during sustained HLS. The extra source clock overlay and differences between runs limit attribution to transport alone. These results do not size Raspberry Pi deployment.
+
+**Transport decision.** Prefer low-latency HLS provisionally on the observed Windows Chromium build. The choice rests on strict loopback socket observations combined with startup, rendering, recovery, and recorder isolation. Native Chromium WHEP provided fresher live pictures and faster cold starts and recovery in the observed trials. Its strict socket failure is unresolved. HLS used MSE with the installed hls.js runtime. Native HLS, other browser builds, and Safari were outside this run. MediaMTX provides compressed remuxing and there is no extra upstream publisher or transcoder. A future authorized HLS route needs to apply the camera grant to every playlist, init object, part, and segment, preserve blocking reload, and keep the relay behind the server boundary. WHEP would instead need to authorize peer creation and bind later signaling and teardown to the same authenticated session and camera. Pi throughput, memory, browser performance, on-target authorization, physical NET-1 loss and formal SYS-5 / VT-9, NET-3 / VT-2, SYS-1 / SYS-2, and SEC-2 / VT-8 remain open. [MediaMTX browser playback](https://mediamtx.org/docs/read/web-browsers).
+
+| Criterion | Windows synthetic evidence |
+| --- | --- |
+| LC-1 | Verified. Blank, static, and historical playback controls were clear. The WHEP-only wildcard UDP binds disappeared at peer closure. |
+| LC-2 | Verified. Two compositor-observed 1080p HLS feeds sustained about 20 fps for at least 60 s. |
+| LC-3 | Verified. All ten independent HLS viewer starts met five seconds. |
+| LC-4 | Verified. Both changed source markers arrived within 30 s after restoration. |
+| LC-5 | Verified. Each unaffected feed kept presenting frames and its recorder kept the same launch count. |
+| LC-6 | Verified. Valid MP4 publication and indexing continued, authorized range playback returned 206, and SQLite could briefly acquire an exclusive lock. |
+| LC-7 | Verified for HLS at the sampled phases. WHEP failed the same strict bound-socket criterion. |
+| LC-8 | Verified for the bounded sample. Measured browser buffering and source age, process resources, player destruction, muxer cleanup and fixture teardown. |
+| LC-9 | Verified. Existing local tools and runtime asset only. The production pipeline and dependency manifests stayed intact. |
+| LC-10 | Verified. Existing experimental and regression coverage was preserved, and both candidates were compared against the retained thresholds. |
+
+**Regression and verdict.** The Windows default run passed 196 of 206 tests in 183.640 s with three platform-specific and seven opt-in skips. With `LAVN_RUN_COMPARE=1`, all six comparison tests passed in 285.350 s, including HLS startup, sustained playback and isolation, socket controls, and the corrected WHEP freshness measurement. A fresh HLS fixture also verified expected listener ownership before playback, at first frames, during playback, and after shutdown, including removal of the temporary fixture. The unchanged WHEP LV-8 test (`-k strict_browser_udp_listener_boundary` with `LAVN_RUN_LIVE=1`) reproduced all six non-loopback UDP sockets and failed. JavaScript syntax checks and tracked and new-file whitespace checks passed. Increment 3A.1 is a **PASS** for provisional HLS feasibility on this Windows loopback fixture. WHEP LV-8 remains open.
 
 ### P2 Phase 2C Increment 3A concurrent live transport feasibility
 
@@ -476,8 +565,9 @@ The tests used locally configured IP addresses and Tapo Camera Accounts. The cur
 | NET-3 / VT-2 | Re-establish a lost stream within 30 s | **Partially demonstrated on Windows:** both physical cameras recovered automatically. Manual power restoration to the streaming log took 24.669 s and 23.774 s. Power removal to the unavailable log took 6.967 s and 5.889 s, exceeding the separate 5 s loss-report target in both runs. The loss-report acceptance definition, RTSP reachability timing, and Pi 5 behavior remain open. |
 | SYS-4, DET-3 / VT-4; DET-1 / VT-3 | Selectable models through a common adapter; default-model benchmark. Table 4 summarizes ≥90% true positives; Table 1 includes a ±5% expression. | **Deferred:** implement/test default and alternative models without engine changes; confirm benchmark acceptance interpretation before formal sign-off. §4 specifies 100 pre-labeled clips. |
 | CLP-1 / VT-5; STO-1 / VT-6 | 2 ± 1-minute event clips including pre-roll; seven-day rolling retention within stated tolerance | **Foundational recording demonstrated:** live MP4 publication and offline adjacent-segment assembly succeeded. Event clips, pre-roll and rolling retention remain deferred. The observed budget overshoot must be addressed or bounded before STO-1 / VT-6 verification. |
-| SYS-1, SYS-2, SEC-2 / VT-8 | On-prem processing/storage, no video sent to internet-hosted services, authenticated dashboard | **Loopback playback demonstrated:** a development token and server-owned grant gate access to generated recordings on Windows. Deployment egress and production dashboard authentication remain untested. |
-| SYS-5 / VT-9; SYS-6 / VT-7; SYS-7 / VAL-1 | Live dashboard feeds within 5 s; event notification within 30 s of confirmation; setup within 5 min and integrated residential workflow | **Deferred:** the associated end-to-end capabilities are not implemented. |
+| SYS-1, SYS-2, SEC-2 / VT-8 | On-prem processing/storage, no video sent to internet-hosted services, authenticated dashboard | **Loopback playback demonstrated:** a development token and server-owned grant gate access to generated recordings on Windows. The low-latency HLS experiment passed the sampled loopback bound-socket audit. Deployment egress, live authorization, and production dashboard authentication remain untested. |
+| SYS-5 / VT-9 | Both live dashboard feeds within 5 s | **Partially demonstrated:** ten warm loopback HLS trials presented both synthetic feeds within 5 s in Windows Chromium. Authenticated dashboard, physical cameras, and target-platform verification remain open. |
+| SYS-6 / VT-7; SYS-7 / VAL-1 | Event notification within 30 s of confirmation; setup within 5 min and integrated residential workflow | **Deferred:** the associated end-to-end capabilities are not implemented. |
 
 ## 6. Current Repository State
 
@@ -555,11 +645,11 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | Check a disposable MediaMTX low-latency HLS alternative on Windows. | Verify listener bindings before the timed runs, then apply the same two-feed rendered-frame, five-second startup, and recorder/indexer isolation checks. |
+| 1 | Prototype same-origin HLS authorization over loopback using disposable feeds. | Authorize each playlist, init object, part and segment against its camera grant. Verify blocking reload, revocation, expiry, denial of direct relay access, and unchanged listener and recorder isolation. |
 | 2 | Validate clock evidence and unknown-time policy for capture-UTC retrieval. | Verify live RTSP packet association across reordered video and reconnects before enabling capture-UTC queries. |
 | 3 | Deploy on the Raspberry Pi 5 and verify physical recovery. | Check camera profiles, ONVIF discovery, 1080p feasibility, and POSIX SIGTERM cleanup. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 4 | Implement retention and storage-capacity management. | Measure camera bitrate and usable Pi storage. Bound or mitigate recording-budget overshoot before verifying STO-1 / VT-6, and check that retention preserves intended recordings. |
 | 5 | Prototype the detector input separately from recording, then define the common model adapter. | Verify that the 5 fps default reaches 4–6 fps at the detection input under concurrent load. Check frame age and recording performance with a slow model. Compare primary sampling with the secondary source and test two compatible models. |
 | 6 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** Compare low-latency HLS with the WHEP evidence using the same disposable sources and listener audit. Raspberry Pi seek, decode, playback, and live transport verification remain gated by power availability.
+**Next milestone.** Verify a small authorized HLS route with the same disposable sources and strict socket checks. Raspberry Pi seek, decode, playback, and live transport verification remain gated by power availability.
