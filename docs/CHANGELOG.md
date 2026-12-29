@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-29 — Plan recording retention and capacity without modifying the archive
+
+- **Files.** Added `scripts/retention_planning.py` and focused and opt-in tests in `tests/test_retention_planning.py`. Extended the Windows native helper with handle-relative directory enumeration and metadata opens. Updated the handoff with the inventory and capacity contracts.
+- **Policy.** Report logical bytes for indexed and unconfirmed finalized media, stage data, manifests, index files and unexpected storage. Plan only provisional expiration of valid finalized files with a matching snapshot and sufficient publication evidence. Use the seven-day STO-1 target as the default. Capacity pressure leaves the age threshold intact and reports insufficient headroom when applicable.
+- **Verification.** RT-1 through RT-10 passed within the Windows development scope. The focused suite passed 13 of 15 tests with two declared skips, including unavailable Windows symlink creation. The junction and hard-link checks passed. The scale run observed 40,320 recordings in 14.609 s with at most 200 rows per page and 12 returned candidates. The opt-in two-recorder test passed and each camera added four valid indexed recordings. The full Windows run passed 216 of 231 tests in 286.658 s with 15 declared skips. Syntax and whitespace checks passed.
+- **Follow-up.** The pause guard's measured maximum overshoot in this run was 77,457 bytes. Safe deletion coordination, index consistency, the production age policy, and target storage and Pi verification remain open. The next increment should validate a recoverable file/index transition in disposable fixtures before enabling deletion.
+
 ### 2026-12-28 — Audit relay credentials and reader isolation
 
 - **Files.** Updated `scripts/recording_http.py` to recheck live authorization before committing protected responses. Updated the authorized-live and recorder fixtures to pass the disposable recorder password over their existing private stdin pipe. Added `tests/test_relay_isolation_audit.py` and deterministic expiry, eviction, and in-flight revocation checks in `tests/test_live_hls_http.py`.

@@ -9,6 +9,7 @@ import stat
 
 _SHARE_READ = 1
 _SHARE_WRITE = 2
+_SHARE_DELETE = 4
 _READ_ATTRIBUTES = 0x80
 _READ_DATA_OR_LIST_DIRECTORY = 1
 _SYNCHRONIZE = 0x100000
@@ -20,9 +21,12 @@ _BACKUP_SEMANTICS = 0x02000000
 _SYNCHRONOUS_IO_NONALERT = 0x20
 _CASE_INSENSITIVE = 0x40
 _FILE_ATTRIBUTE_TAG_INFO = 9
+_FILE_ID_BOTH_DIRECTORY_INFO = 10
+_FILE_ID_BOTH_DIRECTORY_RESTART_INFO = 11
 _FILE_ID_INFO = 18
 _FILE_TYPE_DISK = 1
 _INVALID_HANDLE = ct.c_void_p(-1).value
+_NO_MORE_FILES = 18
 
 
 class UnsafeWindowsPath(Exception):
@@ -48,6 +52,15 @@ class _Attributes(ct.Structure):
 
 class _FileId(ct.Structure):
     _fields_ = [("volume", ct.c_uint64), ("file_id", ct.c_ubyte * 16)]
+
+
+class _DirectoryEntry(ct.Structure):
+    _fields_ = [("next_offset", w.DWORD), ("file_index", w.DWORD),
+                ("created", ct.c_int64), ("accessed", ct.c_int64), ("modified", ct.c_int64),
+                ("changed", ct.c_int64), ("size", ct.c_int64), ("allocation", ct.c_int64),
+                ("attributes", w.DWORD), ("name_length", w.DWORD), ("ea_size", w.DWORD),
+                ("short_name_length", ct.c_char), ("short_name", w.WCHAR * 12),
+                ("file_id", ct.c_int64), ("name", w.WCHAR)]
 
 
 _kernel = ct.WinDLL("kernel32", use_last_error=True)
@@ -86,7 +99,7 @@ def open_drive(anchor):
     return handle
 
 
-def open_child(parent, name, *, directory):
+def open_child(parent, name, *, directory, metadata_only=False):
     if name in ("", ".", "..") or any(character in name for character in "\\/\0:"):
         raise UnsafeWindowsPath
     buffer = ct.create_unicode_buffer(name)
@@ -96,9 +109,13 @@ def open_child(parent, name, *, directory):
     ios = _IoStatus()
     handle = w.HANDLE()
     share = _SHARE_READ | (_SHARE_WRITE if directory else 0)
+    access = _READ
+    if metadata_only:
+        share = _SHARE_READ | _SHARE_WRITE | _SHARE_DELETE
+        access = _READ_ATTRIBUTES | _SYNCHRONIZE
     # One component relative to the held parent. Open reparse objects themselves
     # so the caller can reject their attributes on the actual returned handle.
-    result = _ntdll.NtCreateFile(ct.byref(handle), _READ, ct.byref(obj), ct.byref(ios), None,
+    result = _ntdll.NtCreateFile(ct.byref(handle), access, ct.byref(obj), ct.byref(ios), None,
                                  0, share, _FILE_OPEN, _OPEN_REPARSE_POINT | _SYNCHRONOUS_IO_NONALERT,
                                  None, 0)
     if result < 0:
@@ -111,13 +128,42 @@ def checked_identity(handle, *, directory):
     if not _kernel.GetFileInformationByHandleEx(handle, _FILE_ATTRIBUTE_TAG_INFO, ct.byref(attrs), ct.sizeof(attrs)):
         raise ct.WinError(ct.get_last_error())
     if (attrs.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            or bool(attrs.attributes & stat.FILE_ATTRIBUTE_DIRECTORY) != directory
+            or directory is not None and bool(attrs.attributes & stat.FILE_ATTRIBUTE_DIRECTORY) != directory
             or _kernel.GetFileType(handle) != _FILE_TYPE_DISK):
         raise UnsafeWindowsPath
     info = _FileId()
     if not _kernel.GetFileInformationByHandleEx(handle, _FILE_ID_INFO, ct.byref(info), ct.sizeof(info)):
         raise ct.WinError(ct.get_last_error())
     return info.volume, int.from_bytes(bytes(info.file_id), "little")
+
+
+def directory_names(handle):
+    """Enumerate names in bounded blocks from an already verified directory handle."""
+    buffer = ct.create_string_buffer(64 * 1024)
+    info_class = _FILE_ID_BOTH_DIRECTORY_RESTART_INFO
+    name_offset = _DirectoryEntry.name.offset
+    while _kernel.GetFileInformationByHandleEx(handle, info_class, buffer, len(buffer)):
+        info_class = _FILE_ID_BOTH_DIRECTORY_INFO
+        offset = 0
+        while True:
+            if offset + ct.sizeof(_DirectoryEntry) > len(buffer):
+                raise UnsafeWindowsPath
+            entry = _DirectoryEntry.from_buffer(buffer, offset)
+            start = offset + name_offset
+            end = start + entry.name_length
+            if end > len(buffer) or not entry.name_length or entry.name_length % 2:
+                raise UnsafeWindowsPath
+            name = buffer[start:end].decode("utf-16-le", errors="surrogatepass")
+            if name not in (".", ".."):
+                yield name
+            if not entry.next_offset:
+                break
+            if entry.next_offset < end - offset:
+                raise UnsafeWindowsPath
+            offset += entry.next_offset
+    error = ct.get_last_error()
+    if error != _NO_MORE_FILES:
+        raise ct.WinError(error)
 
 
 def to_read_fd(handle):
