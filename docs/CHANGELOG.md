@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-29 — Verify conditional packet timing associations
+
+- **Files.** Added `tests/test_packet_timing.py`, added a post-inspection test hook to `tests/test_capture_timing.py`, and updated the development handoff and changelog.
+- **Decision and evidence.** Exact H.264 VCL evidence joined 97 live 1080p20 input dumps to finalized packets and independent source markers within observed windows. The generated matrix matched 183 of 276 source-file packets and withheld the rest as ambiguous. The reordered live dump was invalidated. The reconnect recorder published and indexed after its observer overflowed. FFmpeg 9.1 produced no pre-mux statistics in stream copy, so capture UTC remains unknown.
+- **Verification.** Metadata passed 32 tests in 27.201 s. The original capture-timing suite passed five in 99.707 s with the final fixture hook and its live test enabled. The packet-timing default suite passed seven with one opt-in skip in 11.935 s. The opt-in run passed eight in 113.563 s. The full Windows regression passed 255 of 276 in 303.999 s with 21 declared skips. Tracked and new-file whitespace checks passed. The handoff records the individual PT-1 through PT-10 verdicts, resource costs and timing distributions.
+- **Traceability and follow-up.** PASS for synthetic feasibility. Close Windows-only timing investigation and move next to P3 detector-input and frame-sampling feasibility. Further source-clock and packet-observation work depends on authorized camera and Raspberry Pi tests. RM-7 remains PARTIAL PASS. Formal STO-1 / VT-6, applicable security verification, and production clock and retention-age policy remain open.
+
 ### 2026-12-29 — Evaluate capture-UTC evidence with marked synthetic recordings
 
 - **Files.** Added `tests/test_capture_timing.py` and updated the development handoff and changelog.

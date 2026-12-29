@@ -375,6 +375,9 @@ class CaptureTimingLiveTests(unittest.TestCase):
     def url(self, name):
         return f"rtsp://{faults.LOOPBACK}:{self.rtsp_port}/{name}"
 
+    def observe_finalized(self, identity, publication, observed, frames, source_frames):
+        """Optional experiment hook, called by the test after finalized-file inspection."""
+
     def test_two_recorders_publish_during_capture_and_reconnect_without_utc(self):
         started = monotonic()
         names = tuple(self.profiles)
@@ -454,6 +457,7 @@ class CaptureTimingLiveTests(unittest.TestCase):
                 "progress_match": "unsupported", "estimate": result.recording_time.issue.value,
             }
             print(json.dumps(document), flush=True)
+            self.observe_finalized(identity, publication, observed, evidence.frames, matched)
             return document
 
         def check_catalog(identity):
