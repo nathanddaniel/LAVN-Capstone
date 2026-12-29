@@ -437,18 +437,23 @@ class _Handler(BaseHTTPRequestHandler):
         if len(parts) != 5 or not _LIVE_CAMERA.fullmatch(parts[3]):
             raise _ResponseError(400, "invalid_live_request")
         camera, resource = parts[3:]
-        if context is not self.server._context or not self.server.grant.permits_live(camera):
-            raise _ResponseError(403, "access_denied")
+        self._require_live_grant(context, camera)
         if self.command != "GET":
             raise _ResponseError(405, "method_not_allowed", (("Allow", "GET"),))
         if self._header("Range") is not None:
             raise _ResponseError(400, "live_range_unsupported")
 
         def write(kind, body):
+            # A blocking playlist reload can outlast the admission decision.
+            self._require_live_grant(self._authenticated_context(), camera)
             self._headers(200, kind, len(body))
             self._write(body)
 
         self.server.live.deliver(camera, resource, target.query, self._deadline, write)
+
+    def _require_live_grant(self, context, camera):
+        if context is not self.server._context or not self.server.grant.permits_live(camera):
+            raise _ResponseError(403, "access_denied")
 
     def _dispatch(self):
         self._check_origin()

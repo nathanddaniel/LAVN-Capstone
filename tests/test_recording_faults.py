@@ -74,7 +74,7 @@ class RelayConnection(socketserver.BaseRequestHandler):
             pass
 
 
-def run_test_service(root, first_port, second_port, budget, indexing=False, *, rtsp_userinfo=""):
+def run_test_service(root, first_port, second_port, budget, indexing=False, *, rtsp_userinfo="", observe_launch=None):
     """Run the real supervisor with injected loopback cameras and a test control pipe."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     recording.SEGMENT_SECONDS = 2
@@ -91,6 +91,8 @@ def run_test_service(root, first_port, second_port, budget, indexing=False, *, r
         ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
 
     def track_recorder(command, **kwargs):
+        if observe_launch is not None:
+            observe_launch(command, kwargs)
         child = popen(command, **kwargs)
         if "-progress" in command:
             name = kwargs["cwd"].parents[1].name

@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-28 — Audit relay credentials and reader isolation
+
+- **Files.** Updated `scripts/recording_http.py` to recheck live authorization before committing protected responses. Updated the authorized-live and recorder fixtures to pass the disposable recorder password over their existing private stdin pipe. Added `tests/test_relay_isolation_audit.py` and deterministic expiry, eviction, and in-flight revocation checks in `tests/test_live_hls_http.py`.
+- **Findings.** Both relay reader credentials permit RTSP and HLS on both configured paths. A fresh private HLS reference permits same-path media retrieval without a second credential check. Browser-facing references and development credentials received 401 at the relay. Fixture process checks still found the corresponding RTSP credentials in the publisher and recorder FFmpeg arguments. The Pi isolation plan and limits are in the handoff.
+- **Verification.** RI-1 through RI-8 passed in the Windows synthetic scope. Seven focused HTTP tests, the installed-relay audit, and two authorized browser cases passed. The isolated full run passed 203 of 216 tests in 186.451 s with 13 declared skips. An earlier concurrent run reported a catalog traversal error. The focused catalog retest and full rerun passed. JavaScript syntax and whitespace checks passed. The separate WHEP LV-8 check reproduced six Chromium UDP sockets outside loopback.
+- **Traceability.** All 14 starts met the synthetic SYS-5 feasibility threshold, with a higher post-idle median than 3B. Both NET-3 synthetic recoveries completed within 30 s, and independent recorder publication, indexing and authorized historical range delivery passed. Resume the remaining P2 requirements. Pi deployment isolation and formal SYS-1 / SYS-2 / SEC-2 / VT-8 verification remain deferred.
+
 ### 2026-12-28 — Authorize camera-scoped low-latency HLS over loopback
 
 - **Files.** Added `scripts/live_hls.py`, `experiments/authorized_live/`, and focused live HTTP and Windows browser integration tests. Extended `scripts/recording_http.py` and reused the existing HLS player and synthetic fixture helpers. Synchronized the historical HTTP handle-count test with worker cleanup and updated the handoff.

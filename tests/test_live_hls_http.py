@@ -102,6 +102,70 @@ class LiveHTTPTests(unittest.TestCase):
     def get(self, server, camera, resource, auth=None):
         return request(server, "GET", f"/api/live/{camera}/{resource}", auth)
 
+    def test_ri6_inflight_reload_rechecks_session_and_grant_before_output(self):
+        grant = DevelopmentGrant(frozenset(CAMERAS))
+        for change, expected in (("session", 401), ("grant", 403)):
+            with self.subTest(change=change), upstream() as relay, self.delivery(relay, grant) as (server, auth):
+                status, _, master = self.get(server, CAMERAS[0], MASTER, auth)
+                self.assertEqual(status, 200)
+                resource = master.decode().splitlines()[-1] + "&_HLS_msn=10&_HLS_part=0"
+                release = Event()
+
+                def respond(handler):
+                    relay.waiting.set()
+                    if release.wait(2):
+                        handler.send_response(200)
+                        handler.send_header("Content-Type", live_hls._PLAYLIST_TYPE)
+                        handler.send_header("Content-Length", str(len(MEDIA_BODY)))
+                        handler.end_headers()
+                        handler.wfile.write(MEDIA_BODY.encode())
+
+                relay.responses[MEDIA] = 200, live_hls._PLAYLIST_TYPE, respond
+                with ThreadPoolExecutor(1) as pool:
+                    pending = pool.submit(self.get, server, CAMERAS[0], resource, auth)
+                    try:
+                        self.assertTrue(relay.waiting.wait(1))
+                        if change == "session":
+                            server._session_token = token_urlsafe(32)
+                        else:
+                            server.grant = DevelopmentGrant(frozenset(CAMERAS[1:]))
+                    finally:
+                        release.set()
+                    status, headers, body = pending.result(timeout=3)
+                self.assertEqual(status, expected)
+                self.assertEqual(headers["Content-Type"], "application/json")
+                self.assertEqual(json.loads(body)["error"],
+                                 "authentication_required" if expected == 401 else "access_denied")
+                count = len(relay.calls)
+                self.assertEqual(self.get(server, CAMERAS[0], resource, auth)[0], expected)
+                self.assertEqual(len(relay.calls), count)
+
+    def test_ri4_session_idle_refresh_expiration_and_capacity(self):
+        delivery = live_hls.LiveHLS(1, "fixture", self.password, CAMERAS)
+        first, second = (token_urlsafe(24) for _ in range(2))
+        camera, peer = CAMERAS
+        with patch.object(live_hls, "monotonic", return_value=100.0) as clock:
+            delivery._session(camera, first, RELAY_SESSION)
+            with self.assertRaises(live_hls.LiveError) as denied:
+                delivery._session(peer, first)
+            self.assertEqual(denied.exception.status, 404)
+            clock.return_value += live_hls.SESSION_IDLE - 1
+            self.assertTrue(delivery._session(camera, first) == RELAY_SESSION)
+            clock.return_value += live_hls.SESSION_IDLE
+            with self.assertRaises(live_hls.LiveError) as expired:
+                delivery._session(camera, first)
+            self.assertEqual(expired.exception.status, 404)
+            delivery._session(camera, first, RELAY_SESSION)
+            delivery._session(camera, second, RELAY_SESSION)
+            delivery._session(camera, first)
+            for _ in range(live_hls.SESSION_LIMIT - 1):
+                delivery._session(camera, token_urlsafe(24), RELAY_SESSION)
+            self.assertEqual(len(delivery._sessions), live_hls.SESSION_LIMIT)
+            self.assertTrue(delivery._session(camera, first) == RELAY_SESSION)
+            with self.assertRaises(live_hls.LiveError) as evicted:
+                delivery._session(camera, second)
+            self.assertEqual(evicted.exception.status, 404)
+
     def test_camera_scope_every_resource_and_header_privacy(self):
         with upstream() as relay, self.delivery(relay, DevelopmentGrant(frozenset({CAMERAS[0]}))) as (server, auth):
             status, headers, body = self.get(server, CAMERAS[0], MASTER, auth)

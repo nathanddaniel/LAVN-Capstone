@@ -52,13 +52,16 @@ class AuthorizedFixture(compare.MarkedPublishers, whep.LiveFixture):
         self.server = self.spawn([whep.faults.MEDIAMTX, str(config)], "mediamtx.log")
         self.wait_for(lambda: self.listener_ready() and self.tcp_ready(self.hls_port), "both relay listeners")
 
-    def start_recorders(self):
+    def start_recorders(self, *, audit_launches=False):
         self.service_log = "recorders.log"
         self.service = self.spawn(
-            [sys.executable, "-B", __file__, "record", str(self.archive), str(self.rtsp_port)],
+            [sys.executable, "-B", __file__, "record-audit" if audit_launches else "record",
+             str(self.archive), str(self.rtsp_port)],
             self.service_log, control=True,
-            env=os.environ | {"LAVN_FIXTURE_RECORDER": self.recorder_secret},
         )
+        # Deliver the fixture credential over the existing private control pipe.
+        self.service.stdin.write((self.recorder_secret + "\n").encode("ascii"))
+        self.service.stdin.flush()
 
     def log(self, name):
         value = super().log(name)
@@ -310,8 +313,23 @@ class AuthorizedLiveIntegration(unittest.TestCase):
         self.assertTrue(all(ms <= 5000 for _, ms in targets), targets)
 
 
-if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "record":
+if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] in ("record", "record-audit"):
     root, port = Path(sys.argv[2]), int(sys.argv[3])
     # The recorder runs in a detached fixture process with no repository archive.
-    info = f"fixture-recorder:{os.environ.pop('LAVN_FIXTURE_RECORDER')}@"
-    raise SystemExit(whep.faults.run_test_service(root, port, port, 500_000_000, True, rtsp_userinfo=info))
+    secret = sys.stdin.readline(129).removesuffix("\n")
+    if re.fullmatch(r"[A-Za-z0-9_-]{43}", secret) is None:
+        raise SystemExit("Invalid recorder fixture credential")
+    info = f"fixture-recorder:{secret}@"
+
+    def describe_launch(command, options):
+        role = "recorder" if "-progress" in command else "probe"
+        environment = options.get("env")
+        values = os.environ if environment is None else environment
+        print(json.dumps({"credential_launch": role,
+                          "recorder_secret_in_args": any(secret in str(arg) for arg in command),
+                          "environment": "inherited" if environment is None else "explicit",
+                          "recorder_secret_in_env": any(secret in value for value in values.values())}), flush=True)
+
+    observer = describe_launch if sys.argv[1] == "record-audit" else None
+    raise SystemExit(whep.faults.run_test_service(root, port, port, 500_000_000, True,
+                                                rtsp_userinfo=info, observe_launch=observer))
