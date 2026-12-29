@@ -1,9 +1,11 @@
 """Disposable detector input for the NET-2 Windows feasibility experiment."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
+from itertools import count
+import math
 import re
 import subprocess
 from threading import Condition, Event, Lock, Thread
@@ -12,7 +14,11 @@ from urllib.parse import urlsplit
 
 
 PIXEL_FORMAT = "gray8"
-MAX_IMAGE_BYTES = 640 * 360
+MAX_IMAGE_PIXELS = 640 * 360
+MAX_IMAGE_BYTES = MAX_IMAGE_PIXELS * 3
+_LAYOUTS = {"gray8": (1, "Y", "gray"), "rgb24": (3, "RGB", "rgb24")}
+_GENERATIONS = count(1)
+_GENERATION_LOCK = Lock()
 CAMERA_ID = re.compile(r"[A-Za-z0-9_-]+", re.ASCII)
 DECODE_LINE = re.compile(rb"showinfo[^\]]*\]\s+n:\s*\d+\s+pts:")
 
@@ -25,13 +31,63 @@ class ImageFormat:
 
     def __post_init__(self):
         if (type(self.width) is not int or type(self.height) is not int
-                or self.width <= 0 or self.height <= 0 or self.size > MAX_IMAGE_BYTES
-                or self.pixel_format != PIXEL_FORMAT):
+                or not 1 <= self.width <= 640 or not 1 <= self.height <= 640
+                or self.width * self.height > MAX_IMAGE_PIXELS
+                or not isinstance(self.pixel_format, str) or self.pixel_format not in _LAYOUTS):
             raise ValueError("unsupported experimental image format")
 
     @property
+    def channels(self):
+        return _LAYOUTS[self.pixel_format][0]
+
+    @property
+    def channel_order(self):
+        return _LAYOUTS[self.pixel_format][1]
+
+    @property
+    def row_bytes(self):
+        return self.width * self.channels
+
+    @property
     def size(self):
-        return self.width * self.height
+        return self.row_bytes * self.height
+
+
+@dataclass(frozen=True)
+class DetectorProfile:
+    """Bounded packed image and pacing configuration for one reader lifetime."""
+
+    image: ImageFormat = ImageFormat(320, 180)
+    rate: float = 5
+    max_frame_bytes: int = MAX_IMAGE_BYTES
+    freshness_s: float | None = None
+    stall_s: float | None = None
+    startup_s: float = 9
+
+    def __post_init__(self):
+        if (not isinstance(self.image, ImageFormat)
+                or type(self.max_frame_bytes) is not int
+                or not self.image.size <= self.max_frame_bytes <= MAX_IMAGE_BYTES
+                or type(self.rate) not in (int, float) or not 1 <= self.rate <= 20):
+            raise ValueError("unsupported detector profile")
+        freshness = max(0.8, 2.5 / self.rate) if self.freshness_s is None else self.freshness_s
+        stall = max(1.5, 4 / self.rate) if self.stall_s is None else self.stall_s
+        if (type(freshness) not in (int, float) or not 1.5 / self.rate <= freshness <= 5
+                or type(stall) not in (int, float) or not freshness < stall <= 8
+                or type(self.startup_s) not in (int, float) or not stall <= self.startup_s <= 15):
+            raise ValueError("detector deadlines do not fit the sample period")
+        object.__setattr__(self, "freshness_s", freshness)
+        object.__setattr__(self, "stall_s", stall)
+
+    @property
+    def period_s(self):
+        return 1 / self.rate
+
+    @property
+    def host_gap_ns(self):
+        # Media time drives selection. This shorter guard limits wall-time
+        # catch-up bursts while allowing ordinary transport and clock jitter.
+        return round(0.6 * self.period_s * 1e9)
 
 
 @dataclass(frozen=True)
@@ -82,12 +138,16 @@ class Delivery:
 class LatestFrame:
     """One owned pending frame. Consumers release the lock before doing work."""
 
-    def __init__(self, camera, image, *, stale_s=0.8, clock=monotonic_ns):
-        if not CAMERA_ID.fullmatch(camera) or not isinstance(image, ImageFormat) or not 0 < stale_s <= 10:
+    def __init__(self, camera, image, *, stale_s=None, clock=monotonic_ns):
+        if not isinstance(camera, str) or not CAMERA_ID.fullmatch(camera):
             raise ValueError("invalid slot configuration")
+        profile = image if isinstance(image, DetectorProfile) else DetectorProfile(image=image)
+        if stale_s is not None:
+            profile = replace(profile, freshness_s=stale_s)
         self.camera = camera
-        self.image = image
-        self.stale_ns = round(stale_s * 1e9)
+        self.profile = profile
+        self.image = profile.image
+        self.stale_ns = round(profile.freshness_s * 1e9)
         self.clock = clock
         self._changed = Condition()
         self._generation = 0
@@ -102,7 +162,8 @@ class LatestFrame:
             if self._state is InputState.CLOSED:
                 raise RuntimeError("detector slot is closed")
             self._discard()
-            self._generation += 1
+            with _GENERATION_LOCK:
+                self._generation = next(_GENERATIONS)
             self._state = InputState.STARTING
             self._sequence = -1
             self._seen_ns = None
@@ -198,10 +259,13 @@ def read_frame(pipe, image):
 def sample_args(image, *, decoded_telemetry=False):
     # Select one existing source frame at a time using presentation timestamps.
     # Passthrough prohibits output-rate duplication after the selection filter.
+    profile = image if isinstance(image, DetectorProfile) else DetectorProfile(image=image)
+    image = profile.image
+    interval = profile.period_s - 0.001
     filters = [
-        r"select=not(isnan(t))*(isnan(prev_selected_t)+gte(t-prev_selected_t\,0.199))",
+        rf"select=not(isnan(t))*(isnan(prev_selected_t)+gte(t-prev_selected_t\,{interval:.9f}))",
         f"scale={image.width}:{image.height}:flags=area",
-        "format=gray",
+        f"format={_LAYOUTS[image.pixel_format][2]}",
     ]
     if decoded_telemetry:
         filters.insert(0, "showinfo=checksum=0")
@@ -210,23 +274,27 @@ def sample_args(image, *, decoded_telemetry=False):
 
 
 class DetectorReader:
-    """One decoder per authorized disposable source and a finite retry budget."""
+    """One decoder per authorized disposable source and a finite retry budget.
 
-    def __init__(self, ffmpeg, url, slot, *, verify=None, on_admit=None, startup_s=9, stall_s=1.5,
-                 attempts=8):
+    Synchronous hooks are for bounded fixture evidence only. A future model
+    consumes from the slot on its own worker.
+    """
+
+    def __init__(self, ffmpeg, url, slot, *, verify=None, on_admit=None, attempts=8):
         parsed = urlsplit(url)
         if (parsed.scheme != "rtsp" or parsed.hostname != "127.0.0.1" or not parsed.port
                 or not parsed.username or not parsed.password or parsed.path != f"/{slot.camera}"
                 or parsed.query or parsed.fragment):
             raise ValueError("detector experiment requires an authorized loopback path")
-        if not 0 < startup_s <= 15 or not 0 < stall_s <= 5 or not 1 <= attempts <= 10:
+        if type(attempts) is not int or not 1 <= attempts <= 10:
             raise ValueError("detector reader deadline or retry budget outside fixture limits")
         self.slot, self.verify, self.on_admit = slot, verify, on_admit
-        self.startup_s, self.stall_s, self.attempts = startup_s, stall_s, attempts
+        self.profile, self.attempts = slot.profile, attempts
+        socket_timeout = math.ceil(max(2, self.profile.stall_s + 0.5) * 1e6)
         self._command = [
             ffmpeg, "-nostdin", "-nostats", "-hide_banner", "-v", "info", "-rtsp_transport", "tcp",
-            "-timeout", "2000000", "-analyzeduration", "500000", "-probesize", "131072",
-            "-threads:v", "2", "-i", url, *sample_args(slot.image, decoded_telemetry=True),
+            "-timeout", str(socket_timeout), "-analyzeduration", "500000", "-probesize", "131072",
+            "-threads:v", "2", "-i", url, *sample_args(self.profile, decoded_telemetry=True),
         ]
         self._stop = Event()
         self._lock = Lock()
@@ -279,7 +347,7 @@ class DetectorReader:
                         self._last_sample = monotonic()
                         self._counts["selected"] += 1
                     # Bound local delivery during probe catch-up or delayed input bursts.
-                    if admitted_at is not None and now - admitted_at < 120_000_000:
+                    if admitted_at is not None and now - admitted_at < self.profile.host_gap_ns:
                         with self._lock:
                             self._counts["paced_out"] += 1
                         continue
@@ -345,7 +413,7 @@ class DetectorReader:
             while not self._stop.wait(0.05):
                 with self._lock:
                     last = self._last_sample
-                deadline = started + self.startup_s if last is None else last + self.stall_s
+                deadline = started + self.profile.startup_s if last is None else last + self.profile.stall_s
                 if not images.is_alive() or process.poll() is not None or monotonic() >= deadline:
                     break
         finally:

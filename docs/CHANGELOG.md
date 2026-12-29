@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-29 — Generalize experimental detector input profiles
+
+- **Files.** Updated `experiments/detector_input.py`, `tests/test_detector_input.py`, and the development documentation.
+- **Decision and evidence.** Added immutable 1–20 fps gray8 and packed RGB24 profiles, bounded frame sizes and period-aware selection, host pacing and health deadlines. The approved 5 ± 1 fps baseline stays in place. Two authorized 1080p20 sources delivered 120 gray8 samples at 2 fps and 599 RGB24 samples near 10 fps over 60 s while both recorders published and indexed. Generated 7 fps selection yielded 6.667 fps because a 20 fps source advances in 50 ms ticks.
+- **Verification.** The unchanged pre-change index gate passed one test in 4.754 s. Focused detector tests passed 11 with two opt-in skips in 1.437 s. Both opt-in cases and all focused detector tests passed in 256.853 s. The focused live-index and HTTP playback suites passed 34 tests, and the full Windows regression passed 266 of 289 in 297.760 s with 23 declared skips. Syntax, whitespace and detector cleanup checks passed.
+- **Traceability and follow-up.** CF-1 through CF-10 pass for Windows synthetic feasibility. The next bounded increment is P3 Phase 3B Increment 1, Common Model Adapter Contract and Lifecycle Feasibility, under the proposed direct-inference direction. Formal VT-2, physical cameras and Raspberry Pi capacity remain open. RM-7 remains PARTIAL PASS and production capture UTC stays unknown.
+
 ### 2026-12-29 — Verify bounded detector frame sampling with two synthetic feeds
 
 - **Files.** Added `experiments/detector_input.py` and `tests/test_detector_input.py` and updated the development handoff and changelog.

@@ -4,6 +4,7 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -33,7 +34,8 @@ from recording_metadata import Confidence
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from experiments.authorized_live.relay import relay_config
 from experiments.detector_input import (
-    DetectorFrame, DetectorReader, ImageFormat, IncompleteFrame, InputState, LatestFrame, read_frame, sample_args,
+    DetectorFrame, DetectorProfile, DetectorReader, ImageFormat, IncompleteFrame, InputState, LatestFrame,
+    read_frame, sample_args,
 )
 
 try:
@@ -67,20 +69,27 @@ def read_marker(data, image):
     serial = 0
     for bit in range(24):
         x = (bit * 2 + 4) * cell + cell // 2
-        a, b = data[marker_y * image.width + x], data[marker_y * image.width + x + cell]
+        start = marker_y * image.row_bytes + x * image.channels
+        a, b = data[start], data[start + cell * image.channels]
         if min(a, b) > 65 or max(a, b) < 190:
             raise ValueError("invalid synthetic frame marker")
         serial |= (a > b) << bit
     return serial
 
 
-def write_scene(pipe, profile, references, stop, *, paced, count, paused=None):
+def write_scene(pipe, profile, references, stop, *, paced, count, paused=None, colored=False):
     """Texture and two moving shapes are rendered before marking/encoding."""
     width, height = profile.width, profile.height
     rows = [bytes(64 + (x // 16 * 7 + band * 11 + profile.tag * 19) % 100
                   for x in range(width)) for band in range(12)]
     background = b"".join(rows[(y // 18) % len(rows)] for y in range(height))
-    chroma = bytes([128]) * (width * height // 2)
+    if colored:
+        neutral = bytes([128]) * (width // 2) * (height // 20)
+        rows_per_plane = height // 2 - height // 20
+        chroma = b"".join(neutral + (bytes([left]) * (width // 4) + bytes([right]) * (width // 4))
+                          * rows_per_plane for left, right in ((92, 166), (164, 93)))
+    else:
+        chroma = bytes([128]) * (width * height // 2)
     shape_w, shape_h = width // 5, height // 6
     shapes = [bytes(205 - (x // 8 * 9 + band * 11) % 44 for x in range(shape_w))
               for band in range(8)]
@@ -196,6 +205,152 @@ class DetectorInputUnitTests(unittest.TestCase):
                     "rtsp://user:password@127.0.0.1:9999/camera-2"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 DetectorReader("ffmpeg", url, self.slot)
+
+
+class ConfigurableDetectorTests(unittest.TestCase):
+    def test_profile_limits_and_derived_deadlines(self):
+        default = DetectorProfile()
+        self.assertEqual((default.image, default.rate, default.freshness_s, default.stall_s),
+                         (OUTPUT, 5, 0.8, 1.5))
+        rgb = ImageFormat(640, 360, "rgb24")
+        self.assertEqual((rgb.channels, rgb.channel_order, rgb.row_bytes, rgb.size), (3, "RGB", 1920, 691200))
+        for rate in (0, 21, True, "5", float("inf"), float("nan")):
+            with self.subTest(rate=rate), self.assertRaises(ValueError):
+                DetectorProfile(rate=rate)
+        for settings in ({"image": rgb, "max_frame_bytes": 691199}, {"max_frame_bytes": 691201},
+                         {"rate": 1, "freshness_s": 0.8}, {"rate": 1, "stall_s": 1.5},
+                         {"startup_s": float("nan")}, {"freshness_s": True}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                DetectorProfile(**settings)
+        with self.assertRaises(ValueError):
+            ImageFormat(641, 1)
+        slow = DetectorProfile(rate=1)
+        self.assertEqual((slow.freshness_s, slow.stall_s), (2.5, 4))
+        self.assertEqual(DetectorProfile(rate=20).host_gap_ns, 30_000_000)
+
+    def test_stop_restart_rejects_previous_generation_and_wrong_packed_format(self):
+        old_slot = LatestFrame(CAMERAS[0], DetectorProfile())
+        old = DetectorFrame(CAMERAS[0], old_slot.begin(), 0, OUTPUT, bytes(OUTPUT.size), monotonic_ns())
+        self.assertTrue(old_slot.offer(old))
+        old_slot.close()
+        self.assertIs(old_slot.take().state, InputState.CLOSED)
+        gray_restart = LatestFrame(CAMERAS[0], DetectorProfile(rate=2))
+        self.assertGreater(gray_restart.begin(), old.generation)
+        self.assertFalse(gray_restart.offer(old))
+        rgb = ImageFormat(320, 180, "rgb24")
+        slot = LatestFrame(CAMERAS[0], DetectorProfile(rgb, 10))
+        generation = slot.begin()
+        self.assertFalse(slot.offer(old))
+        wrong = DetectorFrame(CAMERAS[0], generation, 1, OUTPUT, bytes(OUTPUT.size), monotonic_ns())
+        self.assertFalse(slot.offer(wrong))
+        with self.assertRaises(ValueError):
+            DetectorFrame(CAMERAS[0], generation, 1, rgb, bytes(OUTPUT.size), monotonic_ns())
+        new = DetectorFrame(CAMERAS[0], generation, 1, rgb, bytes(rgb.size), monotonic_ns())
+        self.assertTrue(slot.offer(new))
+        self.assertIs(slot.take().frame, new)
+
+    def test_rgb_partial_assembly_and_rate_dependent_host_guard(self):
+        image = ImageFormat(2, 1, "rgb24")
+        self.assertEqual(read_frame(FragmentedPipe([b"ab", b"c", b"def"]), image), b"abcdef")
+        with self.assertRaises(IncompleteFrame):
+            read_frame(FragmentedPipe([b"abc"]), image)
+        for rate in (1, 20):
+            with self.subTest(rate=rate):
+                profile = DetectorProfile(image, rate)
+                period = int(profile.period_s * NANOSECONDS)
+                times = iter([NANOSECONDS, NANOSECONDS + period // 8, NANOSECONDS + period,
+                              NANOSECONDS + 2 * period])
+                clock = [0]
+                offered = []
+
+                def observe():
+                    clock[0] = next(times)
+                    return clock[0]
+
+                slot = LatestFrame(CAMERAS[0], profile, clock=lambda: clock[0])
+                reader = DetectorReader("ffmpeg", "rtsp://fixture:dummy@127.0.0.1:8554/camera-1", slot,
+                                        on_admit=offered.append)
+                generation = slot.begin()
+                with patch("experiments.detector_input.monotonic_ns", observe):
+                    reader._images(BytesIO(b"abcdef" * 4), generation)
+                self.assertEqual([frame.sequence for frame in offered], [0, 2, 3])
+                self.assertEqual(reader.snapshot()[1]["paced_out"], 1)
+                self.assertIs(slot.take().state, InputState.UNAVAILABLE)
+
+    def test_one_fps_freshness_spans_a_healthy_sample_interval(self):
+        now = [0]
+        profile = DetectorProfile(ImageFormat(2, 1), 1)
+        slot = LatestFrame(CAMERAS[0], profile, clock=lambda: now[0])
+        generation = slot.begin()
+        self.assertTrue(slot.offer(DetectorFrame(CAMERAS[0], generation, 0, profile.image, b"ab", now[0])))
+        now[0] = NANOSECONDS
+        self.assertIs(slot.snapshot()[0], InputState.CURRENT)
+        now[0] = int(profile.freshness_s * NANOSECONDS)
+        self.assertIs(slot.take().state, InputState.STALE)
+
+
+@unittest.skipUnless(faults.FFMPEG, "FFmpeg required for generated profile verification")
+class ConfigurableDetectorGeneratedTests(unittest.TestCase):
+    def source(self, path, *, rate, count, gap=False):
+        profile = timing.Profile(8, width=640, height=360, rate=rate)
+        filters = ["-vf", r"setpts=PTS+if(gte(N\,60)\,1/TB\,0)"] if gap else []
+        with subprocess.Popen([faults.FFMPEG, "-nostdin", "-v", "error", *profile.encoder_args(),
+                               *filters, str(path)], stdin=subprocess.PIPE) as process:
+            try:
+                write_scene(process.stdin, profile, [], Event(), paced=False, count=count, colored=True)
+                self.assertEqual(process.wait(timeout=12), 0)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=3)
+
+    def samples(self, path, profile):
+        result = subprocess.run(
+            [faults.FFMPEG, "-nostdin", "-v", "error", "-threads:v", "2", "-i", str(path),
+             *sample_args(profile)[:-1], "-frames:v", "160", "pipe:1"],
+            check=True, capture_output=True, timeout=15)
+        size = profile.image.size
+        self.assertEqual(len(result.stdout) % size, 0)
+        images = [result.stdout[i:i + size] for i in range(0, len(result.stdout), size)]
+        ids = [read_marker(image, profile.image) for image in images]
+        self.assertEqual(ids, sorted(set(ids)))
+        self.assertTrue(all(value >> 16 == 8 for value in ids))
+        return ids, images
+
+    def test_rates_packed_rgb_and_source_rate_limit(self):
+        with TemporaryDirectory(prefix="lavn-detector-profiles-") as directory:
+            path = Path(directory) / "20fps.mp4"
+            self.source(path, rate=20, count=120)
+            for rate, expected in ((1, 6), (2, 12), (5, 30), (7, 40), (10, 60), (20, 120)):
+                with self.subTest(rate=rate):
+                    image = ImageFormat(320, 180, "rgb24") if rate == 10 else OUTPUT
+                    ids, images = self.samples(path, DetectorProfile(image, rate))
+                    self.assertEqual(len(ids), expected)
+                    if rate == 10:
+                        offset = image.row_bytes * (image.height // 2)
+                        left = offset + (image.width // 4) * image.channels
+                        right = offset + (3 * image.width // 4) * image.channels
+                        red = images[0][left:left + image.channels]
+                        blue = images[0][right:right + image.channels]
+                        self.assertGreater(red[0], red[2] + 30)
+                        self.assertGreater(blue[2], blue[0] + 30)
+                        print(json.dumps({"rgb_patch_left": list(red), "rgb_patch_right": list(blue)}), flush=True)
+                    print(json.dumps({"source_fps": 20, "configured_fps": rate, "samples": len(ids),
+                                      "media_seconds": 6, "measured_fps": len(ids) / 6}), flush=True)
+            slow = Path(directory) / "4fps.mp4"
+            self.source(slow, rate=4, count=24)
+            ids, _ = self.samples(slow, DetectorProfile(rate=20))
+            self.assertEqual(len(ids), 24)
+            print(json.dumps({"source_fps": 4, "configured_fps": 20, "samples": len(ids),
+                              "media_seconds": 6, "measured_fps": len(ids) / 6}), flush=True)
+
+    def test_timestamp_gap_has_no_duplicated_or_manufactured_samples(self):
+        with TemporaryDirectory(prefix="lavn-detector-gap-") as directory:
+            path = Path(directory) / "gap.mp4"
+            self.source(path, rate=20, count=120, gap=True)
+            ids, _ = self.samples(path, DetectorProfile(rate=5))
+        self.assertEqual(len(ids), 30)
+        self.assertEqual([serial & 65535 for serial in ids], list(range(0, 120, 4)))
 
 
 @unittest.skipUnless(faults.FFMPEG, "FFmpeg required for generated H.264")
@@ -354,7 +509,7 @@ class DetectorInputLiveTests(unittest.TestCase):
     def url(self, role, camera):
         return f"rtsp://fixture-{role}:{self.secrets[role]}@127.0.0.1:{self.port}/{camera}"
 
-    def publisher(self, camera, tag, stack):
+    def publisher(self, camera, tag, stack, *, colored=False):
         profile = timing.Profile(tag, width=1920, height=1080)
         stop, paused = Event(), Event()
         refs = []
@@ -367,7 +522,8 @@ class DetectorInputLiveTests(unittest.TestCase):
 
         def produce():
             try:
-                write_scene(process.stdin, profile, refs, stop, paced=True, count=SOURCE_LIMIT, paused=paused)
+                write_scene(process.stdin, profile, refs, stop, paced=True, count=SOURCE_LIMIT, paused=paused,
+                            colored=colored)
             except (BrokenPipeError, OSError):
                 pass
 
@@ -402,15 +558,23 @@ class DetectorInputLiveTests(unittest.TestCase):
                 self.run_configuration(enabled)
         self.assertLess(monotonic(), self.deadline)
 
-    def run_configuration(self, enabled):
-        archive = self.root / ("sampled" if enabled else "baseline")
+    def test_mixed_gray2_rgb10_with_concurrent_recording_and_slow_consumers(self):
+        profiles = {
+            CAMERAS[0]: DetectorProfile(OUTPUT, rate=2),
+            CAMERAS[1]: DetectorProfile(ImageFormat(320, 180, "rgb24"), rate=10),
+        }
+        self.run_configuration(True, profiles)
+        self.assertLess(monotonic(), self.deadline)
+
+    def run_configuration(self, enabled, profiles=None):
+        archive = self.root / ("mixed" if profiles else "sampled" if enabled else "baseline")
         archive.mkdir()
         counts_lock = Lock()
         recorder_processes = {camera: [] for camera in CAMERAS}
         publications = {camera: [] for camera in CAMERAS}
         detectors = {}
         publishers = {}
-        slots = {camera: LatestFrame(camera, OUTPUT) for camera in CAMERAS}
+        slots = {camera: LatestFrame(camera, profiles[camera] if profiles else OUTPUT) for camera in CAMERAS}
         admissions = {camera: deque(maxlen=METRIC_LIMIT) for camera in CAMERAS}
         deliveries = {camera: deque(maxlen=METRIC_LIMIT) for camera in CAMERAS}
         last_marker = Counter()
@@ -435,6 +599,13 @@ class DetectorInputLiveTests(unittest.TestCase):
 
         def verify(frame):
             serial = read_marker(frame.data, frame.image)
+            if frame.image.pixel_format == "rgb24":
+                y = frame.image.height // 2
+                left = y * frame.image.row_bytes + frame.image.width // 4 * 3
+                right = y * frame.image.row_bytes + (frame.image.width * 3 // 4) * 3
+                if not (frame.data[left] > frame.data[left + 2] + 30
+                        and frame.data[right + 2] > frame.data[right] + 30):
+                    return False
             tag, sequence = serial >> 16, serial & 65535
             with counts_lock:
                 source = publishers[frame.camera]
@@ -466,7 +637,7 @@ class DetectorInputLiveTests(unittest.TestCase):
                         source_ns = source.references[serial & 65535]
                         deliveries[camera].append((now, now - frame.observed_ns, now - source_ns,
                                                    serial, frame.generation))
-                    if camera == CAMERAS[0] and slow.is_set():
+                    if (profiles is not None or camera == CAMERAS[0]) and slow.is_set():
                         cancel.wait(1.25)
             except (AssertionError, IndexError, ValueError) as error:
                 worker_errors.append(type(error).__name__)
@@ -490,7 +661,8 @@ class DetectorInputLiveTests(unittest.TestCase):
         with ExitStack() as resources:
             resources.callback(indexer.shutdown)
             for tag, camera in enumerate(CAMERAS, 1):
-                publishers[camera] = self.publisher(camera, tag, resources)
+                colored = profiles is not None and profiles[camera].image.pixel_format == "rgb24"
+                publishers[camera] = self.publisher(camera, tag, resources, colored=colored)
             self.wait(lambda: all(len(source.references) >= 15 for source in publishers.values()),
                       "both paced publishers")
             with patch.object(subprocess, "Popen", track_recorder), ThreadPoolExecutor(4) as pool:
@@ -549,7 +721,10 @@ class DetectorInputLiveTests(unittest.TestCase):
                                                     for camera, items in publications.items()},
                         **meter.report(STEADY_SECONDS),
                     }), flush=True)
-                    if enabled:
+                    if profiles:
+                        self.check_mixed_slow(detectors, slots, admissions, deliveries, slow, counts_lock,
+                                              launch_counts)
+                    elif enabled:
                         self.exercise_faults(detectors, slots, admissions, deliveries, publishers, slow, index,
                                              launch_counts, counts_lock, resources)
                 finally:
@@ -578,7 +753,12 @@ class DetectorInputLiveTests(unittest.TestCase):
             windows = [[sum(start + i * NANOSECONDS <= row[0] < start + (i + WINDOW_SECONDS) * NANOSECONDS
                             for row in rows) / WINDOW_SECONDS
                         for i in range(0, STEADY_SECONDS, WINDOW_SECONDS)] for rows in (valid, used)]
-            self.assertTrue(all(4 <= rate <= 6 for series in windows for rate in series), windows)
+            profile = slots[camera].profile
+            if profile.rate == 5:
+                self.assertTrue(all(4 <= rate <= 6 for series in windows for rate in series), windows)
+            else:
+                self.assertTrue(all(abs(rate - profile.rate) <= 0.5 for series in windows
+                                    for rate in series), windows)
             for rows, index in ((valid, 1), (used, 3)):
                 serials = [row[index] for row in rows]
                 self.assertEqual(serials, sorted(set(serials)))
@@ -586,14 +766,45 @@ class DetectorInputLiveTests(unittest.TestCase):
             telemetry = {key: value - first[camera].get(key, 0) for key, value in last[camera].items()}
             self.assertTrue(18 <= telemetry["decoded_reported"] / STEADY_SECONDS <= 22, telemetry)
             self.assertEqual(telemetry.get("invalid_evidence", 0), 0)
+            self.assertEqual(telemetry.get("launches", 0), 0)
             print(json.dumps({
                 "camera": camera, "first_valid_ms_from_start": (offered[0][0] - launched) / 1e6,
+                "profile": [profile.rate, profile.image.width, profile.image.height, profile.image.pixel_format],
                 "admitted_fps_windows": windows[0], "consumed_fps_windows": windows[1],
                 "admitted_total": len(valid), "consumed_total": len(used),
                 "reader_counts": telemetry, "slot_counts": slots[camera].snapshot()[3],
                 "host_to_consumer_ms": timing.stats([row[1] / 1000 for row in used]),
                 "source_to_consumer_ms": timing.stats([row[2] / 1000 for row in used]),
             }), flush=True)
+
+    def check_mixed_slow(self, detectors, slots, admissions, deliveries, slow, lock, launch_counts):
+        before = {camera: slots[camera].snapshot() for camera in CAMERAS}
+        slow.set()
+        start = monotonic_ns()
+        sleep(12)
+        end = monotonic_ns()
+        slow.clear()
+        with lock:
+            data = {camera: (tuple(admissions[camera]), tuple(deliveries[camera])) for camera in CAMERAS}
+        for camera, (offered, consumed) in data.items():
+            state, generation, pending, counters = slots[camera].snapshot()
+            profile = slots[camera].profile
+            self.assertIs(state, InputState.CURRENT)
+            self.assertEqual(generation, before[camera][1])
+            self.assertLessEqual(pending, 1)
+            valid = [row for row in offered if start <= row[0] < end]
+            used = [row for row in consumed if start <= row[0] < end]
+            replaced = counters["replaced"] - before[camera][3].get("replaced", 0)
+            self.assertAlmostEqual(len(valid) * 1e9 / (end - start), profile.rate, delta=0.5)
+            self.assertTrue(7 <= len(used) <= 12)
+            self.assertGreaterEqual(replaced, len(valid) - len(used) - 2)
+            self.assertTrue(all(0 <= row[1] < (profile.period_s + 0.2) * 1e9 for row in used))
+            print(json.dumps({"slow_camera": camera, "configured_fps": profile.rate, "valid": len(valid),
+                              "consumed": len(used), "replaced": replaced,
+                              "host_to_consumer_ms": timing.stats([row[1] / 1000 for row in used]),
+                              "source_to_consumer_ms": timing.stats([row[2] / 1000 for row in used])}), flush=True)
+        self.assertEqual(launch_counts(), (1, 1))
+        self.assertTrue(all(reader.snapshot()[1]["launches"] == 1 for reader in detectors.values()))
 
     def exercise_faults(self, detectors, slots, admissions, deliveries, publishers, slow, index,
                         launch_counts, lock, resources):
