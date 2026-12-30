@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-30 — Compare CPU runtimes for the pinned YOLOX-S model
+
+- **Files.** Updated `experiments/yolox_adapter.py`, `experiments/run_yolox_trial.py`, `tests/test_yolox_adapter.py`, `tests/test_yolox_loopback.py` and the development handoff. ONNX Runtime CPU 1.23.2 is an explicit experimental selection. OpenCV DNN remains the default. Both use the same verified FP32 weights, image handling, confidence and suppression, host lifecycle and 800 ms result limit.
+- **Evidence.** Both backends found the two expected people and produced no findings on the empty fixture. All delivered box edges matched and no raw score crossed the confidence threshold. In matched 60 s live Windows windows, OpenCV produced zero current results on either camera. ONNX Runtime produced 139 and 140 current results with median forwards of 406 ms versus 844 ms for OpenCV. Both ONNX Runtime inputs admitted 300 frames. Both runtimes exercised independent recording, indexing, strict export decoding, authenticated playback and source recovery. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3b-increment-2a-matched-cpu-inference-runtime-comparison) includes the per-camera measurements, resource samples, complete dependency pins and reproduction commands.
+- **Verification.** The pre-change index gate passed in 5.346 s. Default discovery passed 279/310 with 31 declared skips. Both opt-in synthetic suites passed (11/11 adapter and 13/13 detector). The existing OpenCV live performance assertion failed again. A new fault-injection test initially queried the wrong telemetry key. The corrected functional rerun passed 8/8, including initialization failure, malformed output, generation, and equivalence checks.
+- **Traceability and follow-up.** Increment 2A is a PARTIAL PASS. RC-7 failed the target of 300 current results per camera in 60 s. Retain ONNX Runtime for controlled comparisons and evaluate one lighter or quantized candidate in a separate increment. Formal NET-2 / VT-2, DET-1 / VT-3, DET-3 / VT-4, SEC-2 / VT-8 and Raspberry Pi performance remain open. Increment 2 and RM-7 remain PARTIAL PASS.
+
 ### 2026-12-30 — Benchmark the first real YOLOX-S adapter
 
 - **Files.** Added `experiments/yolox_adapter.py`, `experiments/run_yolox_trial.py`, `tests/test_yolox_adapter.py` and `tests/test_yolox_loopback.py`. Updated the development handoff and changelog.

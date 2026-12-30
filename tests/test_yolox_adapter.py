@@ -10,17 +10,20 @@ import os
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, get_ident
 from time import monotonic, monotonic_ns, sleep
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import test_detector_input as detector
 from experiments.detector_input import DetectorFrame, LatestFrame
-from experiments.model_adapter import HostState, MAX_FINDINGS, ModelResult, TrustedRegistry
+from experiments.model_adapter import (
+    HostState, MAX_FINDINGS, MAX_MEASUREMENTS, ModelResult, ResultFailure, TrustedRegistry,
+)
 from experiments.yolox_adapter import (
-    ARTIFACT_BYTES, ARTIFACT_NAME, COCO, SPEC, Letterbox, _Decoder, _preprocess, bind_yolox,
+    ARTIFACT_BYTES, ARTIFACT_NAME, COCO, ONNX_RUNTIME, OPENCV, SPEC, Letterbox, _Decoder, _ort_forward, _preprocess,
+    bind_yolox,
 )
 
 
@@ -36,6 +39,12 @@ REFERENCE_SHA256 = {
     "yolox.py": "538b1961890f8112e2851c3f01624be1cf6f5120a27ce8da9b390c73a0f5ada1",
 }
 THREADS = 2
+CONFIDENCE_TOLERANCE = 0.001
+BOX_EDGE_TOLERANCE = 2
+
+
+def trial_backend():
+    return os.environ.get("LAVN_YOLOX_BACKEND", OPENCV)
 
 
 def local_runtime():
@@ -78,13 +87,74 @@ def stages(samples, start, end):
             for name, left, right in (("pre", 0, 1), ("forward", 1, 2), ("post", 2, 3), ("total", 0, 3))}
 
 
+class TrialTimings:
+    """Attribute cold initialization using the host thread that first forwards."""
+
+    def __init__(self):
+        self.initialized = {}
+        self.cold_ms = {}
+        self.stages = defaultdict(lambda: deque(maxlen=MAX_MEASUREMENTS))
+
+    def record(self, camera, *row):
+        if camera is None:
+            self.initialized[get_ident()] = (row[1] - row[0]) / 1e6
+        else:
+            self.cold_ms[camera] = self.initialized[get_ident()]
+            self.stages[camera].append(row)
+
+
 class YoloxConfigTests(unittest.TestCase):
+    def test_ort_session_is_cpu_only_and_validates_the_graph_contract(self):
+        session = Mock()
+        session.get_providers.return_value = ["CPUExecutionProvider"]
+        session.get_inputs.return_value = [SimpleNamespace(name="images", shape=[1, 3, 640, 640],
+                                                           type="tensor(float)")]
+        session.get_outputs.return_value = [SimpleNamespace(name="output", shape=[1, 8400, 85],
+                                                            type="tensor(float)")]
+        session.get_overridable_initializers.return_value = []
+        runtime = Mock()
+        runtime.get_available_providers.return_value = ["AzureExecutionProvider", "CPUExecutionProvider"]
+        runtime.InferenceSession.return_value = session
+        with patch.dict("sys.modules", {"onnxruntime": runtime}):
+            forward = _ort_forward(b"verified by the caller")
+            options = runtime.SessionOptions.return_value
+            runtime.InferenceSession.assert_called_once_with(b"verified by the caller", sess_options=options,
+                                                             providers=["CPUExecutionProvider"], enable_fallback=False)
+            self.assertEqual(options.execution_mode, runtime.ExecutionMode.ORT_SEQUENTIAL)
+            self.assertEqual(options.graph_optimization_level, runtime.GraphOptimizationLevel.ORT_ENABLE_ALL)
+            self.assertEqual((options.intra_op_num_threads, options.inter_op_num_threads), (2, 1))
+            self.assertEqual(options.add_session_config_entry.call_args_list, [
+                call("session.intra_op.allow_spinning", "0"), call("session.inter_op.allow_spinning", "0"),
+            ])
+            blob, output = object(), object()
+            session.run.return_value = [output]
+            self.assertIs(forward(blob), output)
+            session.run.assert_called_once_with(["output"], {"images": blob})
+            session.get_overridable_initializers.return_value = [object()]
+            with self.assertRaises(ValueError):
+                _ort_forward(b"verified by the caller")
+            session.get_overridable_initializers.return_value = []
+            for field, invalid in (("name", "other"), ("shape", [1, None, 85]), ("type", "tensor(double)")):
+                with patch.object(session.get_outputs.return_value[0], field, invalid), self.assertRaises(ValueError):
+                    _ort_forward(b"verified by the caller")
+            session.get_providers.return_value.append("AzureExecutionProvider")
+            with self.assertRaises(ValueError):
+                _ort_forward(b"verified by the caller")
+            runtime.InferenceSession.reset_mock()
+            runtime.get_available_providers.return_value = ["AzureExecutionProvider"]
+            with self.assertRaises(ValueError):
+                _ort_forward(b"verified by the caller")
+            runtime.InferenceSession.assert_not_called()
+
     def test_selection_is_explicit_and_configuration_is_bounded(self):
         registry = TrustedRegistry((bind_yolox("missing.onnx"),), default=SPEC.identifier)
         self.assertEqual(registry.select().spec, SPEC)
+        self.assertEqual(registry.select().config["backend"], OPENCV)
+        self.assertEqual(registry.select(config={"backend": ONNX_RUNTIME}).config["backend"], ONNX_RUNTIME)
         self.assertEqual(registry.select(config={"classes": "person,truck"}).config["classes"], "person,truck")
         for config in ({"path": "arbitrary.onnx"}, {"confidence": True}, {"nms": 1.1},
-                       {"classes": "person,person"}, {"classes": "unknown"}):
+                       {"classes": "person,person"}, {"classes": "unknown"}, {"backend": "cuda"},
+                       {"backend": None}):
             with self.subTest(config=config), self.assertRaises(ValueError):
                 registry.select(config=config)
 
@@ -100,14 +170,15 @@ class YoloxConfigTests(unittest.TestCase):
                 if fixture == "same-size-substitute":
                     with artifact.open("wb") as target:
                         target.truncate(ARTIFACT_BYTES)
-                host = registry.host(slot)
-                host.start()
-                try:
-                    self.await_condition(lambda: host.state is HostState.FAILED)
-                    self.assertEqual(host.telemetry()[0]["initialization_failed"], 1)
-                    self.assertIsNone(host.take_result())
-                finally:
-                    self.assertTrue(host.close())
+                for backend in (OPENCV, ONNX_RUNTIME):
+                    host = registry.host(slot, config={"backend": backend})
+                    host.start()
+                    try:
+                        self.await_condition(lambda: host.state is HostState.FAILED)
+                        self.assertEqual(host.telemetry()[0]["initialization_failed"], 1)
+                        self.assertIsNone(host.take_result())
+                    finally:
+                        self.assertTrue(host.close())
 
     def await_condition(self, condition, timeout=6):
         end = monotonic() + timeout
@@ -127,6 +198,55 @@ class YoloxRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.cv, self.np, self.directory = local_runtime()
         self.artifact = self.directory / ARTIFACT_NAME
+        self.backend = trial_backend()
+
+    @unittest.skipUnless(os.environ.get("LAVN_RUN_YOLOX_EQUIVALENCE") == "1",
+                         "set LAVN_RUN_YOLOX_EQUIVALENCE=1 with both runtimes")
+    def test_matched_fixture_equivalence(self):
+        cv, np = self.cv, self.np
+        factory = bind_yolox(self.artifact)
+        cancel = Event()
+        adapters = {}
+        with ExitStack() as cleanup:
+            for backend in (OPENCV, ONNX_RUNTIME):
+                adapter = adapters[backend] = factory()
+                cleanup.callback(adapter.close)
+                adapter.initialize(factory.validate_config({"backend": backend}), cancel)
+            for sequence, name in enumerate((*POSITIVES, "empty")):
+                with self.subTest(fixture=name):
+                    rgb = (np.full((360, 640, 3), 114, dtype=np.uint8) if name == "empty"
+                           else delivered(cv, np, self.directory, name))
+                    frame = DetectorFrame("comparison", 1, sequence, SPEC.profile.image, rgb.tobytes(),
+                                          monotonic_ns())
+                    findings, scores = {}, {}
+                    for backend, adapter in adapters.items():
+                        with patch.object(adapter._decoder, "findings", wraps=adapter._decoder.findings) as decode:
+                            findings[backend] = adapter.process(frame, cancel)
+                        rows = decode.call_args.args[0][0]
+                        scores[backend] = rows[:, 4] * rows[:, 5:].max(axis=1)
+                    crossing = np.flatnonzero((scores[OPENCV] > .35) != (scores[ONNX_RUNTIME] > .35))
+                    left, right = findings[OPENCV], findings[ONNX_RUNTIME]
+                    print(json.dumps({"fixture": name,
+                                      "findings": {backend: [[f.label, f.confidence, vars(f.box)] for f in items]
+                                                   for backend, items in findings.items()},
+                                      "raw_max_score_delta": float(np.max(abs(scores[ONNX_RUNTIME] - scores[OPENCV]))),
+                                      "threshold_crossings": [[int(i), float(scores[OPENCV][i]),
+                                                               float(scores[ONNX_RUNTIME][i])] for i in crossing]}),
+                          flush=True)
+                    self.assertEqual(len(crossing), 0)
+                    self.assertEqual([f.label for f in left], [f.label for f in right])
+                    for a, b in zip(left, right):
+                        self.assertAlmostEqual(a.confidence, b.confidence, delta=CONFIDENCE_TOLERANCE)
+                        for edge, actual in vars(a.box).items():
+                            self.assertAlmostEqual(actual, getattr(b.box, edge), delta=BOX_EDGE_TOLERANCE)
+                    if name == "empty":
+                        self.assertEqual((left, right), ((), ()))
+                    else:
+                        label, (x, y) = POSITIVES[name]
+                        for items in findings.values():
+                            self.assertTrue(any(f.label == label and f.box.left < x < f.box.right
+                                                and f.box.top < y < f.box.bottom
+                                                and 40 <= f.box.right - f.box.left <= 450 for f in items))
 
     def test_output_validation_filtering_and_bounded_class_aware_nms(self):
         np = self.np
@@ -188,6 +308,9 @@ class YoloxRuntimeTests(unittest.TestCase):
         adapter.reset(1)
         empty = np.full((360, 640, 3), 114, dtype=np.uint8)
         native_nms = cv.dnn.NMSBoxesBatched
+        temporary = TemporaryDirectory(prefix="lavn-yolox-annotations-")
+        self.addCleanup(temporary.cleanup)
+        annotations = Path(temporary.name)
 
         def reference_xywh(boxes, scores, labels, confidence, nms):
             xywh = [[x0, y0, x1 - x0, y1 - y0] for x0, y0, x1, y1 in boxes]
@@ -238,7 +361,7 @@ class YoloxRuntimeTests(unittest.TestCase):
                     cv.rectangle(annotated, (b.left, b.top), (b.right - 1, b.bottom - 1), (0, 255, 0), 2)
                     cv.putText(annotated, f"{f.label} {f.confidence:.2f}", (b.left, max(15, b.top)),
                                cv.FONT_HERSHEY_SIMPLEX, .5, (0, 255, 0), 1)
-                self.assertTrue(cv.imwrite(str(self.directory / f"annotated-{name}.png"), annotated))
+                self.assertTrue(cv.imwrite(str(annotations / f"annotated-{name}.png"), annotated))
 
     def test_actual_host_discards_inflight_result_from_invalidated_generation(self):
         # Isolate generation validation from runtime speed. The benchmark tests
@@ -256,7 +379,7 @@ class YoloxRuntimeTests(unittest.TestCase):
         fixed_ns = 10
         slot = LatestFrame("generation", SPEC.profile, clock=lambda: fixed_ns)
         image = delivered(self.cv, self.np, self.directory, "grace_hopper.jpg").tobytes()
-        host = registry.host(slot)
+        host = registry.host(slot, config={"backend": self.backend})
         with patch("experiments.model_adapter.monotonic_ns", return_value=fixed_ns):
             try:
                 old = slot.begin()
@@ -267,12 +390,16 @@ class YoloxRuntimeTests(unittest.TestCase):
                 slot.invalidate(old)
                 latest = slot.begin()
                 self.assertTrue(slot.offer(DetectorFrame(slot.camera, latest, 0, slot.image, image, fixed_ns)))
+                self.assertTrue(slot.offer(DetectorFrame(slot.camera, latest, 1, slot.image, image, fixed_ns)))
+                self.assertEqual(slot.snapshot()[2], 1)
+                self.assertEqual(slot.snapshot()[3]["replaced"], 1)
                 release.set()
                 result = self.await_condition(host.take_result)
                 self.assertIsInstance(result, ModelResult)
                 self.assertEqual((result.camera, result.activation_id, result.reader_generation, result.image),
                                  (slot.camera, host.activation_id, latest, slot.image))
                 self.assertIsNone(result.capture_utc)
+                self.assertEqual(result.frame_sequence, 1)
                 self.assertIsNone(result.failure)
                 self.assertTrue(any(f.label == "person" for f in result.findings))
                 counts, measurements, _ = host.telemetry()
@@ -284,17 +411,54 @@ class YoloxRuntimeTests(unittest.TestCase):
                 self.assertTrue(host.close())
         self.assertIs(host.state, HostState.STOPPED)
 
+    @unittest.skipUnless(trial_backend() == ONNX_RUNTIME, "ONNX Runtime fault injection requires explicit selection")
+    def test_ort_initialization_and_malformed_output_fail_closed(self):
+        import onnxruntime as ort
+
+        slot = LatestFrame("fault", SPEC.profile, clock=lambda: 10)
+        self.addCleanup(slot.close)
+        registry = TrustedRegistry((bind_yolox(self.artifact),), default=SPEC.identifier)
+        config = {"backend": ONNX_RUNTIME}
+        first = registry.host(slot, config=config)
+        with (patch.object(ort, "InferenceSession", side_effect=RuntimeError("injected session failure")),
+              patch.object(self.cv.dnn, "readNetFromONNX") as opencv):
+            first.start()
+            try:
+                self.await_condition(lambda: first.state is HostState.FAILED)
+                self.assertEqual(first.telemetry()[0]["initialization_failed"], 1)
+                self.assertIsNone(first.take_result())
+                opencv.assert_not_called()
+            finally:
+                self.assertTrue(first.close())
+
+        second = registry.host(slot, config=config)
+        with (patch.object(ort.InferenceSession, "run", return_value=[self.np.zeros((1,), self.np.float32)]),
+              patch("experiments.model_adapter.monotonic_ns", return_value=10)):
+            second.start()
+            try:
+                self.await_condition(lambda: second.state is HostState.READY)
+                generation = slot.begin()
+                image = bytes(640 * 360 * 3)
+                self.assertTrue(slot.offer(DetectorFrame(slot.camera, generation, 0, slot.image, image, 10)))
+                self.await_condition(lambda: second.state is HostState.FAILED)
+                self.assertEqual(second.telemetry()[0][ResultFailure.INFERENCE.value], 1)
+                result = second.take_result()
+                self.assertIsInstance(result, ModelResult)
+                self.assertIs(result.failure, ResultFailure.INFERENCE)
+                self.assertEqual(result.findings, ())
+            finally:
+                self.assertTrue(second.close())
+
     def test_single_and_concurrent_host_cpu_benchmark(self):
         self.assertIsNotNone(detector.psutil)
         for count in (1, 2):
-            timed = defaultdict(lambda: deque(maxlen=1024))
-            registry = TrustedRegistry((bind_yolox(self.artifact, timing=lambda key, *row: timed[key].append(row)),),
-                                       default=SPEC.identifier)
+            timed = TrialTimings()
+            registry = TrustedRegistry((bind_yolox(self.artifact, timing=timed.record),), default=SPEC.identifier)
             with ExitStack() as cleanup:
                 slots = [LatestFrame(f"bench-{i}", SPEC.profile) for i in range(count)]
                 samples = {slot.camera: delivered(self.cv, self.np, self.directory, name).tobytes()
                            for slot, name in zip(slots, POSITIVES)}
-                hosts = [registry.host(slot) for slot in slots]
+                hosts = [registry.host(slot, config={"backend": self.backend}) for slot in slots]
                 generations = []
                 for slot, host in zip(slots, hosts):
                     generations.append(slot.begin())
@@ -309,7 +473,11 @@ class YoloxRuntimeTests(unittest.TestCase):
                 measure = started + 3_000_000_000
                 seconds = 28
                 end = measure + seconds * 1_000_000_000
+                prior_inputs, prior_hosts = {}, {}
                 while (now := monotonic_ns()) < end:
+                    if now >= measure and not prior_inputs:
+                        prior_inputs = {slot.camera: slot.snapshot()[3] for slot in slots}
+                        prior_hosts = {host.camera: host.telemetry()[0] for host in hosts}
                     if now >= next_offer:
                         for slot, generation in zip(slots, generations):
                             self.assertTrue(slot.offer(DetectorFrame(slot.camera, generation, sequence,
@@ -321,23 +489,35 @@ class YoloxRuntimeTests(unittest.TestCase):
                         next_sample += 500_000_000
                     for host in hosts:
                         result = host.take_result()
-                        if result is not None and result.inference_completed_ns >= measure:
+                        taken = monotonic_ns()
+                        if result is not None and result.inference_completed_ns >= measure and taken < end:
                             self.assertIsNone(result.failure)
-                            retrieved[host.camera].append(monotonic_ns() - result.frame_observed_ns)
+                            retrieved[host.camera].append(taken - result.frame_observed_ns)
                     sleep(.005)
-                print(json.dumps({"hosts": count, "seconds": seconds, "warmup_s": 3,
+                print(json.dumps({"backend": self.backend, "hosts": count, "seconds": seconds, "warmup_s": 3,
                                   "opencv_threads": self.cv.getNumThreads(), "opencv": version("opencv-python-headless"),
-                                  "numpy": version("numpy"), "cold_ms": [(end - start) / 1e6
-                                                                         for start, end in timed[None]],
+                                  "numpy": version("numpy"),
                                   "resources": meter.report(seconds)}), flush=True)
                 for slot, host in zip(slots, hosts):
-                    batch = [m for m in host.telemetry()[1] if measure <= m.completed_ns < end]
+                    inputs = slot.snapshot()[3]
+                    counts, window, pending = host.telemetry()
+                    batch = [m for m in window if measure <= m.completed_ns < end]
                     ages = retrieved[slot.camera]
-                    print(json.dumps({"camera": slot.camera, "completed_fps": len(batch) / seconds,
+                    admitted = inputs["admitted"] - prior_inputs[slot.camera].get("admitted", 0)
+                    print(json.dumps({"camera": slot.camera, "cold_ms": timed.cold_ms[slot.camera],
+                                      "admitted_fps": admitted / seconds, "admitted": admitted,
+                                      "replaced_input": inputs.get("replaced", 0) -
+                                      prior_inputs[slot.camera].get("replaced", 0),
+                                      "expired_before_retrieval": counts.get("discarded_before_retrieval", 0) -
+                                      prior_hosts[slot.camera].get("discarded_before_retrieval", 0),
+                                      "completed": len(batch), "completed_fps": len(batch) / seconds,
+                                      "current": len(ages),
                                       "retrieved_valid_fps": len(ages) / seconds, "retrieval_age_ms": distribution(ages),
                                       "completion_age_ms": distribution(m.completed_ns - m.observed_ns for m in batch),
+                                      "service_ms": distribution(m.completed_ns - m.started_ns for m in batch),
                                       "dispositions": dict((kind, sum(m.disposition == kind for m in batch))
                                                            for kind in {m.disposition for m in batch}),
-                                      "stages_ms": stages(tuple(timed[slot.camera]), measure, end)}), flush=True)
+                                      "stages_ms": stages(tuple(timed.stages[slot.camera]), measure, end)}), flush=True)
                     self.assertGreaterEqual(len(batch), 15)
+                    self.assertLessEqual(pending, 1)
                     self.assertTrue(host.close())

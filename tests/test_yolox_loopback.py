@@ -1,6 +1,6 @@
 """RMOD-6 and RMOD-8/9 opt-in Windows loopback with two actual YOLOX hosts."""
 
-from collections import Counter, defaultdict, deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
@@ -15,7 +15,7 @@ from unittest.mock import patch
 import test_detector_input as detector
 import test_recording_faults as faults
 import test_recording_http as historical
-from test_yolox_adapter import POSITIVES, delivered, distribution, local_runtime, stages
+from test_yolox_adapter import POSITIVES, TrialTimings, delivered, distribution, local_runtime, stages, trial_backend
 from camera_config import Camera
 from experiments.detector_input import DetectorReader, InputState, LatestFrame
 from experiments.model_adapter import HostState, MAX_MEASUREMENTS, TrustedRegistry
@@ -54,14 +54,14 @@ class YoloxLoopbackTests(unittest.TestCase):
     def test_two_real_models_with_recording_index_and_authorized_ranges(self):
         self.assertIsNotNone(detector.psutil)
         cv, np, directory = local_runtime()
+        backend = trial_backend()
         cameras = detector.CAMERAS
         clips = {camera: self.build_clip(cv, np, directory, name) for camera, name in zip(cameras, POSITIVES)}
         slots = {camera: LatestFrame(camera, SPEC.profile) for camera in cameras}
-        timed = defaultdict(lambda: deque(maxlen=MAX_MEASUREMENTS))
-        registry = TrustedRegistry((bind_yolox(directory / ARTIFACT_NAME,
-                                               timing=lambda key, *row: timed[key].append(row)),),
+        timed = TrialTimings()
+        registry = TrustedRegistry((bind_yolox(directory / ARTIFACT_NAME, timing=timed.record),),
                                    default=SPEC.identifier)
-        hosts = {camera: registry.host(slot) for camera, slot in slots.items()}
+        hosts = {camera: registry.host(slot, config={"backend": backend}) for camera, slot in slots.items()}
         publications = {camera: deque(maxlen=64) for camera in cameras}
         stop = Event()
         lock = Lock()
@@ -123,8 +123,9 @@ class YoloxLoopbackTests(unittest.TestCase):
                 for camera, slot in slots.items():
                     if active:
                         result = collect(camera, slot.image, previous)
-                        if result is not None and start <= result.inference_completed_ns < end:
-                            retrieved[camera].append((result, monotonic_ns() - result.frame_observed_ns))
+                        taken = monotonic_ns()
+                        if result is not None and start <= result.inference_completed_ns <= taken < end:
+                            retrieved[camera].append((result, taken - result.frame_observed_ns))
                     else:
                         slot.take()
                 if now >= next_sample:
@@ -135,7 +136,7 @@ class YoloxLoopbackTests(unittest.TestCase):
                                   "detectors": [r.snapshot()[0] for r in readers.values()]})
                     next_sample += 500_000_000
                 sleep(.005)
-            print(json.dumps({"phase": "inference" if active else "baseline", "seconds": 60,
+            print(json.dumps({"backend": backend, "phase": "inference" if active else "baseline", "seconds": 60,
                               "resources": meter.report(60)}), flush=True)
             archives = {}
             validation = []
@@ -162,15 +163,22 @@ class YoloxLoopbackTests(unittest.TestCase):
                 rows = retrieved[camera]
                 person_count = sum(any(f.label == "person" for f in result.findings) for result, _ in rows)
                 print(json.dumps({"camera": camera, "configured_fps": slot.profile.rate,
+                                  "cold_ms": timed.cold_ms.get(camera),
+                                  "admitted": delta["admitted"],
                                   "admitted_fps": delta["admitted"] / 60,
                                   "consumed_fps": delta["consumed"] / 60,
+                                  "completed": len(completed), "current": len(rows),
                                   "completed_fps": len(completed) / 60, "current_result_fps": len(rows) / 60,
+                                  "meets_live_target": len(rows) >= 5 * 60 if active else None,
                                   "person_results": person_count, "replaced_input": delta["replaced"],
+                                  "expired_before_retrieval": host_counts.get("discarded_before_retrieval", 0) -
+                                  prior_hosts[camera]["discarded_before_retrieval"],
                                   "host_counters": Counter(host_counts) - prior_hosts[camera],
                                   "completion_dispositions": Counter(item.disposition for item in completed),
                                   "service_ms": distribution(m.completed_ns - m.started_ns for m in completed),
+                                  "completion_age_ms": distribution(m.completed_ns - m.observed_ns for m in completed),
                                   "retrieved_age_ms": distribution(age for _, age in rows),
-                                  "stages_ms": stages(tuple(timed[camera]), start, end),
+                                  "stages_ms": stages(tuple(timed.stages[camera]), start, end),
                                   "publication_offsets_s": [(ts - start) / 1e9 for ts in published_at],
                                   "publication_intervals_s": [(b - a) / 1e9 for a, b in
                                                               zip(published_at, published_at[1:])],
@@ -212,9 +220,10 @@ class YoloxLoopbackTests(unittest.TestCase):
                     for host in hosts.values():
                         host.start()
                         cleanup.callback(host.close)
-                    self.wait(lambda: all(h.telemetry()[0].get("completed", 0) >= 3 for h in hosts.values()),
-                              "three actual warm-up completions per host", 20)
-                    print(json.dumps({"cold_ms": [(end - start) / 1e6 for start, end in timed[None]],
+                    self.wait(lambda: all(h.state is HostState.READY for h in hosts.values()), "both hosts ready")
+                    sleep(8)
+                    self.assertTrue(all(h.telemetry()[0].get("completed", 0) >= 3 for h in hosts.values()))
+                    print(json.dumps({"warmup_s_after_ready": 8,
                                       "warmup_completions": {c: h.telemetry()[0]["completed"]
                                                              for c, h in hosts.items()}}), flush=True)
                     for host in hosts.values():

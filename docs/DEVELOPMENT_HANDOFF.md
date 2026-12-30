@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P3 Phase 3B Increment 2 is a PARTIAL PASS. The official YOLOX-S FP32 candidate detected the expected objects on Windows public-image fixtures, and both concurrent CPU hosts missed the current-result throughput target. The provisional detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Formal verification and Raspberry Pi testing remain open.
+**Status.** P3 Phase 3B Increments 2 and 2A are both PARTIAL PASS. Increment 2A added explicit experimental ONNX Runtime CPU execution for the same YOLOX-S FP32 artifact. In the matched Windows loopback, ONNX Runtime returned 2.32 and 2.33 current results/s per camera versus zero with OpenCV. The experimental target is five per camera within 800 ms. The provisional detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Formal verification and Raspberry Pi testing remain open.
 
 **Evidence.** Current behavior is based on the source and tests. The latest timing evidence uses generated media and disposable loopback archives. Earlier physical-camera, VLC, probe and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -30,7 +30,7 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 | [tests/test_packet_timing.py](../tests/test_packet_timing.py) | H.264 access-unit evidence, FFmpeg diagnostic controls, generated matrix and opt-in packet timing with the two-camera fixture. |
 | [experiments/detector_input.py](../experiments/detector_input.py), [tests/test_detector_input.py](../tests/test_detector_input.py) | Configurable gray8 and RGB24 loopback readers, a single-frame handoff, and generated and opt-in two-camera feasibility tests. |
 | [experiments/model_adapter.py](../experiments/model_adapter.py), [tests/test_model_adapter.py](../tests/test_model_adapter.py) | Trusted adapter contracts, bounded activation and result handling, deterministic lifecycle tests, and an authorized synthetic loopback experiment. |
-| [experiments/yolox_adapter.py](../experiments/yolox_adapter.py), [experiments/run_yolox_trial.py](../experiments/run_yolox_trial.py) | Explicit local OpenCV Zoo YOLOX-S binding and externally timed runtime and recording experiments. |
+| [experiments/yolox_adapter.py](../experiments/yolox_adapter.py), [experiments/run_yolox_trial.py](../experiments/run_yolox_trial.py) | Pinned local OpenCV Zoo YOLOX-S adapter with OpenCV DNN and explicit experimental ONNX Runtime CPU execution, plus equivalence and timed recording trials. |
 | [scripts/recording_index.py](../scripts/recording_index.py) | Local SQLite catalog for both cameras, with trusted publication registration, inventory filters, timing updates, and offline and incremental reconciliation. |
 | [scripts/recording_catalog.py](../scripts/recording_catalog.py) | Separate SQLite v2 reader for identity browsing, session-relative matching, and bounded coverage inspection. |
 | [scripts/recording_media.py](../scripts/recording_media.py), [scripts/_recording_media_windows.py](../scripts/_recording_media_windows.py) | Authorized, handle-relative MP4 opening and segment-local seek planning. The native Windows helper opens and verifies children relative to the parent handle. |
@@ -65,6 +65,126 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and live and historical deployment, LAN access, production rolling retention, capture-UTC calibration, audio, inference, events, the integrated dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P3 Phase 3B Increment 2A matched CPU inference runtime comparison
+
+**Implemented and scoped.** The trusted YOLOX registry accepts `backend="onnxruntime"` explicitly. Its default is `"opencv"`. Both load the same verified bytes of the 35,858,002-byte FP32 artifact pinned in Increment 2. The ONNX Runtime session loads the verified in-memory graph and checks its sole FP32 `images` input (1 × 3 × 640 × 640), sole FP32 `output` (1 × 8400 × 85), provider and absence of overridable initializers. The SHA-256 pin limits loading to this graph and the CPU session validates and initializes its operators. The same adapter handles RGB preprocessing, output and probability validation, COCO scoring, class-aware suppression, delivered-image geometry and the 16-finding cap. Each camera owns its own network or session. The common host retains its one pending frame and result, generation checks, host-owned provenance and 800 ms result age limit. Production capture UTC remains unknown. No production dependency was added.
+
+**Runtime configuration.** OpenCV 4.12.0.88 uses DNN CPU, two configured OpenCV threads and OpenCL disabled. ONNX Runtime CPU 1.23.2 uses only `CPUExecutionProvider`, sequential graph execution, two intra-op threads per session, one inter-op thread, `ORT_ENABLE_ALL` graph optimization and disabled intra- and inter-op spinning. Session fallback is disabled at construction. OpenCV continues to supply shared image operations and NMS. These are comparable configured CPU budgets. OpenCV threading is process-wide and ONNX Runtime creates a pool per session. The measurements do not pin workers to specific cores or attribute the shared process resource counters to individual instances. [ONNX Runtime threading settings](https://onnxruntime.ai/docs/performance/tune-performance/threading.html) · [ONNX Runtime Python API](https://onnxruntime.ai/docs/api/python/api_summary.html)
+
+**Method.** Windows build 26300, AMD Ryzen 5 7520U (four physical cores and eight logical processors), Python 3.12.2, FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. Each backend ran serially in a fresh trial process for each suite. The one- and two-instance isolated windows reused the same public delivered images, offered every 200 ms to the camera slots, with three seconds of warm-up and 28 seconds of measurement per condition. Each live trial used two disposable 1080p20 H.264 loopback publishers, streaming the same portraits, and the same 640 × 360 RGB24 detector profile at 5 fps. The baseline warmed both readers to at least 20 admissions and waited three more seconds before measuring 60 seconds with recording, indexing and sampling active. The inference phase measured another 60 seconds after both hosts were ready for eight seconds and had completed at least three forwards apiece. The 30 s stream-copy segment target, credential scope, recorder workers and index behavior came from the existing loopback fixture.
+
+**Counting and resource measurements.** Admissions, unread replacements and discards before retrieval are counter deltas. Completions are assigned by finish timestamp. A current result requires a completion and retrieval inside the window and passage of the host's unchanged 800 ms guard. Counts can differ by one at a window edge. Duration is wall-clock monotonic time. Windows process user plus system CPU deltas use the first and last samples taken approximately every 500 ms, divided by the full nominal window. One fully used logical processor is 100%. Divide by eight for percent of host logical capacity. This sampling leaves up to approximately one interval outside the CPU delta. Per-process working set is peak sampled RSS. Aggregate working set is the largest simultaneous sum of sampled process RSS values and can count shared pages multiple times. Cold initialization includes checking and loading the artifact and may include a first runtime import. The first native forward can also pay setup costs. Native calls can outlast cooperative cancellation. The disposable runner has a separate process-tree deadline and supplies no production OS-level model isolation.
+
+**Numerical equivalence verified.** The predeclared limits were two delivered-image pixels per edge and 0.001 absolute confidence, with matching labels and counts. Person boxes had to contain the predeclared points and span 40–450 pixels in width. Both runtimes met the limits at confidence 0.35 and NMS 0.50. No raw candidate scores crossed 0.35 on any of the 8,400-row outputs. The secondary tie finding on the Hopper portrait was outside the two expected person detections and appeared in both runtimes. The three-fixture comparison passed in 4.549 s.
+
+| Fixture / finding | OpenCV confidence | ONNX Runtime confidence | Absolute confidence delta | Delivered edges, identical in both |
+| --- | ---: | ---: | ---: | --- |
+| Collins / person | 0.944007814 | 0.944007754 | 5.96 × 10⁻⁸ | [150, 11, 396, 358] |
+| Hopper / person | 0.953760207 | 0.953760147 | 5.96 × 10⁻⁸ | [172, 9, 476, 359] |
+| Hopper / tie | 0.544292569 | 0.544291854 | 7.15 × 10⁻⁷ | [296, 246, 343, 293] |
+| Generated empty | Zero findings | Zero findings | — | — |
+
+The maximum raw objectness × top-class confidence deltas across all grid rows were 1.67 × 10⁻⁶ for Collins, 6.02 × 10⁻⁶ for Hopper and 3.26 × 10⁻⁸ for the empty fixture.
+
+**Regression sequence.** Before editing, the unchanged `py -B -m unittest discover -s tests -p test_live_recording_index.py -k test_large_archive_yields_to_live_notifications_and_uses_bounded_work -v` gate passed in 5.346 s. It reconciled 180 old rows in batches of four and registered live footage in 167.05 ms during a 150 ms held probe. Focused discovery passed 3/9 YOLOX, 10/11 common-adapter and 11/13 detector-input cases in 0.240, 0.507 and 1.184 s, respectively, with the remaining cases skipped as opt-ins. Full default `py -B -m unittest discover -s tests -v` passed 279/310 in 301.969 s with Chrome and all local media tools available. The 31 skips were 26 opt-in cases and five platform cases for Windows handle sharing, symlink permissions or native POSIX links. The final focused rerun covered the backend assertions that were finalized after default discovery.
+
+The OpenCV runtime suite passed 7/9 in 73.136 s with equivalence and ORT fault injection skipped. The initial ORT runtime suite completed both benchmark windows in its 71.607 s run and reported one test error because a new fault-injection assertion queried the wrong telemetry key. The focused rerun used the host's existing `inference_failed` counter and checked the typed failure and empty findings. All eight selected functional cases passed in 12.372 s, including the corrected check, fixture equivalence, generation and output validation. The benchmark logic and the earlier benchmark samples are unaffected by that test correction. The separately enabled synthetic common-adapter and detector-input suites passed 11/11 in 92.358 s and 13/13 in 254.021 s, respectively. The unchanged mixed detector test saw 120 admissions in the 12 s 10 fps slow-consumer window.
+
+AST syntax checks covered all four edited Python files. `git diff --check` and the production-scope and credential review passed. The cleanup check found zero remaining measured Python, FFmpeg or MediaMTX processes and zero disposable test fixture directories. The isolated environment and run logs were kept for reproduction.
+
+**Throughput and frame disposition.** Counts and rates use the window durations above. ORT is ONNX Runtime. Camera A and B refer to the order of the two disposable sources.
+
+| Backend | Window | Camera | Admitted (fps) | Completed (fps) | Current (fps) | Unread replaced | Stale completions | Expired before retrieval | Init ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| OpenCV | Single | A | 140 (5.00) | 36 (1.29) | 11 (0.39) | 104 | 25 | 0 | 94.0 |
+| OpenCV | Dual | A | 140 (5.00) | 30 (1.07) | 0 (0.00) | 110 | 30 | 0 | 110.0 |
+| OpenCV | Dual | B | 140 (5.00) | 30 (1.07) | 0 (0.00) | 110 | 30 | 0 | 141.0 |
+| ORT | Single | A | 140 (5.00) | 91 (3.25) | 91 (3.25) | 49 | 0 | 0 | 156.0 |
+| ORT | Dual | A | 140 (5.00) | 59 (2.11) | 58 (2.07) | 81 | 0 | 1 | 343.0 |
+| ORT | Dual | B | 140 (5.00) | 59 (2.11) | 58 (2.07) | 81 | 1 | 0 | 343.0 |
+| OpenCV | Live baseline | A | 300 (5.00) | 0 (0.00) | 0 (0.00) | 0 | 0 | 0 | — |
+| OpenCV | Live baseline | B | 300 (5.00) | 0 (0.00) | 0 (0.00) | 0 | 0 | 0 | — |
+| OpenCV | Live inference | A | 300 (5.00) | 69 (1.15) | 0 (0.00) | 231 | 69 | 0 | 203.0 |
+| OpenCV | Live inference | B | 299 (4.98) | 69 (1.15) | 0 (0.00) | 231 | 69 | 0 | 219.0 |
+| ORT | Live baseline | A | 300 (5.00) | 0 (0.00) | 0 (0.00) | 0 | 0 | 0 | — |
+| ORT | Live baseline | B | 300 (5.00) | 0 (0.00) | 0 (0.00) | 0 | 0 | 0 | — |
+| ORT | Live inference | A | 300 (5.00) | 139 (2.32) | 139 (2.32) | 160 | 0 | 0 | 671.0 |
+| ORT | Live inference | B | 300 (5.00) | 140 (2.33) | 140 (2.33) | 160 | 0 | 0 | 671.0 |
+
+**Latency.** Values are min / median / nearest-rank p95 / max in milliseconds. The completion count is the sample size for service, age at completion and forward time. The current count is the sample size for age at retrieval. Windows clock granularity rounds some short stages to zero.
+
+| Backend | Window | Camera | Prep | Forward | Post | Host service | Completion age | Retrieval age |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| OpenCV | Single | A | 0 / 0 / 16 / 16 | 703 / 735 / 922 / 1062 | 0 / 0 / 16 / 16 | 718 / 750 / 937 / 1078 | 718 / 860 / 1094 / 1172 | 718 / 766 / 797 / 797 |
+| OpenCV | Dual | A | 0 / 0 / 16 / 16 | 781 / 883 / 1141 / 1141 | 0 / 0 / 16 / 16 | 797 / 898.5 / 1141 / 1141 | 891 / 1000 / 1250 / 1282 | — |
+| OpenCV | Dual | B | 0 / 0 / 16 / 32 | 781 / 875 / 1125 / 1125 | 0 / 0 / 16 / 16 | 782 / 898.5 / 1125 / 1141 | 828 / 1000 / 1203 / 1203 | — |
+| ORT | Single | A | 0 / 0 / 16 / 16 | 265 / 297 / 344 / 422 | 0 / 0 / 16 / 16 | 281 / 297 / 360 / 437 | 281 / 406 / 516 / 578 | 281 / 406 / 516 / 578 |
+| ORT | Dual | A | 0 / 0 / 16 / 16 | 328 / 438 / 625 / 687 | 0 / 0 / 16 / 16 | 343 / 453 / 641 / 719 | 375 / 563 / 735 / 797 | 375 / 570.5 / 734 / 766 |
+| ORT | Dual | B | 0 / 0 / 16 / 16 | 344 / 453 / 625 / 687 | 0 / 0 / 16 / 16 | 359 / 469 / 641 / 687 | 375 / 578 / 719 / 844 | 375 / 578.5 / 704 / 750 |
+| OpenCV | Live inference | A | 0 / 0 / 16 / 16 | 812 / 844 / 1000 / 1110 | 0 / 0 / 16 / 16 | 828 / 859 / 1015 / 1125 | 859 / 984 / 1110 / 1296 | — |
+| OpenCV | Live inference | B | 0 / 0 / 16 / 16 | 812 / 844 / 1000 / 1141 | 0 / 0 / 16 / 16 | 828 / 860 / 1015 / 1157 | 859 / 984 / 1110 / 1375 | — |
+| ORT | Live inference | A | 0 / 0 / 16 / 16 | 359 / 406 / 500 / 578 | 0 / 0 / 16 / 31 | 375 / 422 / 531 / 610 | 406 / 516 / 672 / 750 | 406 / 516 / 672 / 750 |
+| ORT | Live inference | B | 0 / 0 / 16 / 16 | 359 / 406 / 500 / 609 | 0 / 0 / 16 / 16 | 375 / 421.5 / 516 / 609 | 390 / 531 / 656 / 766 | 390 / 532 / 656 / 782 |
+
+**CPU and working set.** Each cell is CPU as percent of one logical processor / peak working set in MiB. For two-process cells, the first reading is camera A and the second is camera B.
+
+| Backend | Window | Samples | Python | Relay | Publisher A / B | Recorder A / B | Detector A / B | Aggregate |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| OpenCV | Single | 56 | 139.1 / 323.5 | — | — | — | — | 139.1 / 323.5 |
+| OpenCV | Dual | 56 | 235.0 / 576.1 | — | — | — | — | 235.0 / 576.1 |
+| ORT | Single | 56 | 186.0 / 226.2 | — | — | — | — | 186.0 / 226.2 |
+| ORT | Dual | 56 | 322.4 / 372.5 | — | — | — | — | 322.4 / 372.5 |
+| OpenCV | Live baseline | 120 | 6.3 / 57.3 | 3.7 / 39.1 | 1.5 / 21.5 · 1.6 / 21.7 | 0.8 / 23.2 · 0.7 / 23.4 | 9.9 / 43.5 · 10.1 / 43.4 | 34.5 / 271.2 |
+| OpenCV | Live inference | 120 | 243.5 / 570.7 | 3.6 / 39.0 | 1.1 / 21.5 · 1.0 / 21.9 | 0.7 / 23.3 · 0.7 / 23.7 | 8.7 / 43.5 · 8.8 / 49.5 | 268.2 / 792.4 |
+| ORT | Live baseline | 120 | 5.7 / 56.9 | 3.6 / 38.2 | 1.4 / 21.7 · 1.6 / 21.7 | 0.7 / 23.6 · 0.7 / 23.4 | 9.7 / 43.6 · 9.8 / 43.6 | 33.3 / 272.2 |
+| ORT | Live inference | 120 | 355.9 / 363.5 | 4.8 / 39.9 | 1.4 / 21.8 · 1.5 / 21.8 | 1.0 / 23.6 · 0.8 / 23.4 | 13.4 / 43.6 · 13.6 / 43.4 | 392.5 / 577.7 |
+
+**Matched change with ONNX Runtime.** Positive throughput differences mean more completions or current results. Relative current throughput is undefined for an OpenCV baseline of zero.
+
+| Window and camera | Completed fps | Current fps | Median forward ms | Median host service ms |
+| --- | --- | --- | --- | --- |
+| Single A | +1.96 (+152.8%) | +2.86 (+727.3%) | -438.0 (-59.6%) | -453.0 (-60.4%) |
+| Dual A | +1.04 (+96.7%) | +2.07 (zero baseline) | -445.0 (-50.4%) | -445.5 (-49.6%) |
+| Dual B | +1.04 (+96.7%) | +2.07 (zero baseline) | -422.0 (-48.2%) | -429.5 (-47.8%) |
+| Live inference A | +1.17 (+101.4%) | +2.32 (zero baseline) | -438.0 (-51.9%) | -437.0 (-50.9%) |
+| Live inference B | +1.18 (+102.9%) | +2.33 (zero baseline) | -438.0 (-51.9%) | -438.5 (-51.0%) |
+
+Aggregate CPU rose by 46.9 points (+33.7%) in the isolated single-instance window, 87.3 points (+37.2%) in the isolated dual-instance window and 124.3 points (+46.4%) in the live inference window. Corresponding peak simultaneous working sets fell by 97.3 MiB (−30.1%), 203.7 MiB (−35.3%) and 214.7 MiB (−27.1%). Live inference used 33.5% of logical host capacity with OpenCV and 49.1% with ONNX Runtime. This was a single serial pair of trials with two still-image publishers. Run order, power state, clock resolution and the repeated scenes limit generalization.
+
+**Live recording, retrieval and recovery verified on loopback.** Each backend indexed two new finalized segments per camera in each 60 s window. With inference active, publication gaps were 30.016 and 30.000 s for OpenCV and 29.891 and 29.890 s for ONNX Runtime, within the 34 s fixture limit. Each run strictly decoded all eight exports and checked H.264, 1920 × 1080, 18–22 fps and unknown capture UTC. Both original recorder children stayed active through the measurement windows. For each camera, the historical range endpoint returned 401 without authentication and 206 with the MP4 signature after authentication during inference. Admissions of 299–300 frames per camera in 60 s fell within the 4–6 fps NET-2 baseline. The test verified one-slot input and result bounds and capped telemetry. In each publisher fault, camera A advanced from detector generation 1 to 3 and resumed completions. Camera B stayed on generation 2 and continued to complete inferences. The fault timing exposed no pending result in either run. The separate held-forward case deterministically verified invalidation of a genuine old-generation forward, replacement of an unread input and correct host attribution of the latest replacement.
+
+**Performance criterion failed.** ONNX Runtime returned current person findings for all 139 and 140 live forwards, with max retrieval ages of 750 and 782 ms, respectively. The target was 300 current results per camera in 60 s. Both cameras admitted 300 frames and replaced 160 unread inputs each. The 406 ms median forward dominated the roughly 422 ms median service time and exceeded the 200 ms admission period. The exact five-fps admission count supplied the minimum input budget for RC-7. Admission counts can vary by a frame at a window edge. OpenCV reproduced the historical current-person failure under the unchanged assertion, with no current result and 69 stale completions per camera. ONNX Runtime passed the live fixture's current-person check in 154.029 s. The OpenCV fixture ran for 152.494 s and failed that check after exercising the recording, playback, source-recovery and cleanup assertions.
+
+| Gate | Windows feasibility verdict |
+| --- | --- |
+| RC-1 | **PASS.** Both loaders use the same verified FP32 bytes with the existing size and SHA-256 pin. Missing, pointer and same-size substituted files failed through both registry selections. |
+| RC-2 | **PASS.** Explicit trusted selection initialized the CPU-only session with validated graph metadata and fallback disabled. Injected initialization failure produced no result and same-camera worker capacity was available for the next activation. |
+| RC-3 | **PASS.** Both expected people, the empty scene, labels, box edges, confidences and candidate threshold checks met the predeclared limits. |
+| RC-4 | **PASS.** Verified malformed output, finite FP32 validation, class-aware suppression, the finding cap, bounded slots, generation invalidation, provenance and cooperative cleanup. |
+| RC-5 | **PASS.** Matched 28 s single- and dual-host measurements and separate 60 s live windows report throughput, latency and resources for both runtimes. |
+| RC-6 | **PASS.** Both cameras recorded, published, indexed, passed strict export decoding and served authorized historical ranges with admission inside the NET-2 baseline during both synthetic trials. |
+| RC-7 | **FAIL.** ONNX Runtime returned 139 and 140 of the required 300 current results per camera in 60 seconds. |
+| RC-8 | **PASS for functional regressions.** The default suite and scoped functional opt-ins passed with declared skips. The existing OpenCV opt-in current-person performance assertion reproduced its failure. |
+
+**Verdict.** Increment 2A is a PARTIAL PASS. Retain ONNX Runtime as an experimental comparator. The tested CPU configuration of YOLOX-S FP32 falls short as the default candidate. The next bounded comparison should test one genuinely lighter or quantized model under the same controls. Synthetic Windows results partially demonstrate NET-2 and exercise SYS-1 / SYS-2, SYS-3 and the experimental SYS-4 / DET-3 contract. Formal VT-2, DET-1 / VT-3, DET-3 / VT-4, SEC-2 / VT-8 and Raspberry Pi inference, storage and process isolation remain open.
+
+**Reproduction.** Use the public fixtures and pinned downloads listed in Increment 2 below. Install the trial dependencies into a separate virtual environment and put FFmpeg, FFprobe and MediaMTX on PATH. Run each command to completion before starting the next. The `equivalence` command runs both runtimes.
+
+```powershell
+$FixtureDir = Join-Path $env:TEMP 'lavn-yolox-2022nov'
+$TrialDir = Join-Path $env:TEMP 'lavn-yolox-2a'
+py -m venv "$TrialDir/venv"
+$TrialPython = "$TrialDir/venv/Scripts/python.exe"
+& $TrialPython -m pip install --only-binary=:all: numpy==2.2.6 opencv-python-headless==4.12.0.88 python-dotenv==1.2.1 psutil==7.2.2 onnxruntime==1.23.2 coloredlogs==15.0.2 flatbuffers==26.12.11 humanfriendly==10.1 mpmath==1.3.0 packaging==26.4 protobuf==7.37.1 pyreadline3==5.0.5 sympy==1.14.0
+& $TrialPython -B -m experiments.run_yolox_trial equivalence $FixtureDir
+& $TrialPython -B -m experiments.run_yolox_trial runtime $FixtureDir --backend opencv
+& $TrialPython -B -m experiments.run_yolox_trial runtime $FixtureDir --backend onnxruntime
+& $TrialPython -B -m experiments.run_yolox_trial live $FixtureDir --backend opencv
+& $TrialPython -B -m experiments.run_yolox_trial live $FixtureDir --backend onnxruntime
+```
+
+The scoped functional rerun used `LAVN_YOLOX_BACKEND=onnxruntime`, `LAVN_RUN_REAL_MODEL=1`, `LAVN_RUN_YOLOX_EQUIVALENCE=1` and `LAVN_YOLOX_DIR` pointing at the public fixtures. Its command was `& $TrialPython -u -B -m unittest discover -s tests -p test_yolox_adapter.py -v -k YoloxConfigTests -k test_actual_host -k test_matched_fixture -k test_ort_initialization -k test_output_validation -k test_public_fixtures`. The synthetic suite commands and flags are listed in Increment 2 below. Local run logs are under `$env:TEMP/lavn-yolox-2a`.
 
 ### P3 Phase 3B Increment 2 real YOLOX-S adapter
 
@@ -1336,10 +1456,10 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | P3 Phase 3B — Narrow CPU performance correction for real inference. | Trial a single targeted CPU runtime or execution adjustment with the same model and fixed inputs. Compare forward latency and valid concurrent throughput at the same 800 ms freshness limit, alongside unchanged recorder and index checks. Use the results to decide whether to benchmark a lighter candidate. |
+| 1 | P3 Phase 3B — Compare a lighter or quantized CPU candidate in a separate increment. | Evaluate a genuinely lighter or quantized model on the same controlled fixture and check the accuracy trade-off. Measure forward latency, current results at the 800 ms limit, detector admission and recorder/index continuity. Compare against the Increment 2A baseline and measure sustainable operating cadence on the target hardware before selecting a default. |
 | 2 | Deploy on the Raspberry Pi 5 and verify physical recovery. | Check camera profiles, ONVIF discovery, 1080p feasibility, and POSIX SIGTERM cleanup. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 3 | Verify retention capacity and relay isolation on the target. | Measure actual bitrate, usable storage, buffered and staged growth, and write endurance. Establish operating headroom and validate least-privilege deployment. Evaluate safe POSIX deletion and power-loss recovery on disposable target storage as separate work before any production activation or formal VT-6. |
 | 4 | Revisit source timing when authorized camera and target testing are available. | Characterize sender clock and exposure-to-encoder delay with a synchronized optical reference. Use a packet audit hook or trace only if a capture-time requirement justifies it. |
 | 5 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** A narrow CPU performance correction, with the current recording and detector-admission controls as comparators. The 640 × 640 forward pass dominates latency and two active CPU hosts missed the freshness and throughput target. Final model selection, capture UTC, Raspberry Pi performance and physical-camera verification remain open.
+**Next milestone.** Evaluate one genuinely lighter or quantized candidate. Retain ONNX Runtime as an experimental comparator and keep the pinned FP32 YOLOX-S results as a reference. The tested FP32 YOLOX-S configuration falls short as a CPU default-model candidate. The future setup wizard should offer a recommended default and compatible user-selected models. Choose sampling cadence based on measured model and hardware capacity while preserving the formal NET-2 baseline. Classical motion detection remains optional. Raspberry Pi inference, storage behavior and process isolation, physical-camera recovery, formal detection accuracy and security verification remain open.

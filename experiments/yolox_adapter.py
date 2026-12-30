@@ -14,6 +14,9 @@ ARTIFACT_NAME = "object_detection_yolox_2022nov.onnx"
 ARTIFACT_BYTES = 35_858_002
 ARTIFACT_SHA256 = "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063"
 TENSOR_SIDE = 640
+INPUT_NAME, INPUT_SHAPE = "images", (1, 3, TENSOR_SIDE, TENSOR_SIDE)
+OUTPUT_NAME, OUTPUT_SHAPE = "output", (1, 8400, 85)
+OPENCV, ONNX_RUNTIME = "opencv", "onnxruntime"
 STRIDES = (8, 16, 32)
 COCO = (
     "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
@@ -60,6 +63,48 @@ def _preprocess(cv, np, rgb):
     return np.ascontiguousarray(padded.transpose(2, 0, 1)[None]), Letterbox(width, height, scale)
 
 
+def _opencv_forward(cv, np, artifact):
+    net = cv.dnn.readNetFromONNX(np.frombuffer(artifact, dtype=np.uint8))
+    net.setPreferableBackend(cv.dnn.DNN_BACKEND_OPENCV)
+    net.setPreferableTarget(cv.dnn.DNN_TARGET_CPU)
+
+    def forward(blob):
+        net.setInput(blob)
+        return net.forward()
+
+    return forward
+
+
+def _ort_forward(artifact):
+    import onnxruntime as ort
+
+    provider = "CPUExecutionProvider"
+    if provider not in ort.get_available_providers():
+        raise ValueError("ONNX Runtime CPU execution provider is unavailable")
+    options = ort.SessionOptions()
+    options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    options.intra_op_num_threads = 2
+    options.inter_op_num_threads = 1
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+    session = ort.InferenceSession(artifact, sess_options=options, providers=[provider], enable_fallback=False)
+    if session.get_providers() != [provider]:
+        raise ValueError("expected only the ONNX Runtime CPU execution provider")
+    for nodes, name, shape in ((session.get_inputs(), INPUT_NAME, INPUT_SHAPE),
+                               (session.get_outputs(), OUTPUT_NAME, OUTPUT_SHAPE)):
+        if [(node.name, tuple(node.shape), node.type) for node in nodes] != [(name, shape, "tensor(float)")]:
+            raise ValueError("incompatible YOLOX graph input or output")
+    if session.get_overridable_initializers():
+        raise ValueError("unexpected overridable YOLOX graph initializers")
+
+    def forward(blob):
+        output, = session.run([OUTPUT_NAME], {INPUT_NAME: blob})
+        return output
+
+    return forward
+
+
 class _Decoder:
     def __init__(self, cv, np):
         self.cv, self.np = cv, np
@@ -73,7 +118,7 @@ class _Decoder:
     def findings(self, output, transform, confidence, nms, allowed):
         np = self.np
         if (not isinstance(output, np.ndarray) or output.dtype != np.float32
-                or output.shape != (1, len(self.grid), 5 + len(COCO))
+                or output.shape != OUTPUT_SHAPE
                 or not np.isfinite(output).all()):
             raise ValueError("incompatible YOLOX output tensor")
         rows = output[0]
@@ -111,11 +156,11 @@ class _YoloxAdapter:
 
     def __init__(self, artifact, timing):
         self._artifact, self._timing = artifact, timing
-        self._net = self._decoder = None
+        self._forward = self._decoder = None
 
     @staticmethod
     def validate_config(config):
-        if config.keys() - {"confidence", "nms", "classes"}:
+        if config.keys() - {"confidence", "nms", "classes", "backend"}:
             raise ValueError("unknown YOLOX configuration")
         confidence, nms = config.get("confidence", 0.35), config.get("nms", 0.5)
         if any(type(value) not in (int, float) or not 0.01 <= value <= 0.99
@@ -127,7 +172,10 @@ class _YoloxAdapter:
         labels = classes.split(",")
         if classes != "*" and (len(set(labels)) != len(labels) or set(labels) - set(COCO)):
             raise ValueError("unknown or duplicate COCO class")
-        return {"confidence": confidence, "nms": nms, "classes": classes}
+        backend = config.get("backend", OPENCV)
+        if backend not in (OPENCV, ONNX_RUNTIME):
+            raise ValueError("unknown YOLOX CPU backend")
+        return {"confidence": confidence, "nms": nms, "classes": classes, "backend": backend}
 
     def initialize(self, config, cancel):
         started = monotonic_ns()
@@ -143,9 +191,8 @@ class _YoloxAdapter:
         if not 1 <= cv.getNumThreads() <= 4:
             raise ValueError("configure one to four OpenCV threads before starting model hosts")
         self._cv, self._np = cv, np
-        self._net = cv.dnn.readNetFromONNX(np.frombuffer(artifact, dtype=np.uint8))
-        self._net.setPreferableBackend(cv.dnn.DNN_BACKEND_OPENCV)
-        self._net.setPreferableTarget(cv.dnn.DNN_TARGET_CPU)
+        self._forward = (_ort_forward(artifact) if config["backend"] == ONNX_RUNTIME
+                         else _opencv_forward(cv, np, artifact))
         self._decoder = _Decoder(cv, np)
         self._confidence, self._nms = config["confidence"], config["nms"]
         self._allowed = (frozenset() if config["classes"] == "*"
@@ -164,8 +211,7 @@ class _YoloxAdapter:
             frame.image.height, frame.image.width, 3)
         blob, transform = _preprocess(self._cv, self._np, rgb)
         preprocessed = monotonic_ns()
-        self._net.setInput(blob)
-        output = self._net.forward()
+        output = self._forward(blob)
         forwarded = monotonic_ns()
         if cancel.is_set():
             return ()
@@ -175,7 +221,7 @@ class _YoloxAdapter:
         return findings
 
     def close(self):
-        self._net = self._decoder = None
+        self._forward = self._decoder = None
 
 
 def bind_yolox(artifact, *, timing=None):
