@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-30 — Integrate NanoDet and verify mixed real-model operation
+
+- **Files.** Added `experiments/nanodet_adapter.py`, `experiments/onnx_cpu.py` and `tests/test_nanodet_adapter.py`. Updated the YOLOX adapter, experiment runner, isolated and live benchmark fixtures, and development handoff. The separate NanoDet adapter binds the original verified OpenCV Zoo FP32 artifact at revision `5bfd47077350a726ad440dd7bd1e1e35e8ebcfb2` and shares ONNX Runtime CPU settings through the existing trusted host.
+- **Evidence.** Both native preprocessing and detections met the pinned reference tolerances. On nine public person annotations, NanoDet and YOLOX-S each matched six. NanoDet produced two unmatched person findings and YOLOX-S produced none. Two NanoDet instances delivered exactly 300 current person results each in 60 s within 800 ms. The matched YOLOX-S run delivered 144 and 145. The mixed assignment delivered 300 with NanoDet and 199 with YOLOX-S. All three live trials verified independent recording, indexing, strict decode, authorized playback and source recovery.
+- **Verification.** The pre-change index gate passed in 4.995 s. Default discovery passed 280/319 with 39 declared skips. The final NanoDet and YOLOX functional runs passed 6/6 and 7/7. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3b-increment-3-nanodet-and-multi-model-compatibility) records dependency pins, reproduction commands, resource use and LM-1 through LM-10.
+- **Traceability and follow-up.** Increment 3 passes Windows feasibility, including LM-9. Advance NanoDet to provisional model-selection evaluation with model-dependent operating profiles and Raspberry Pi characterization. Formal NET-2 / VT-2, DET-1 / VT-3, DET-3 / VT-4, SEC-2 / VT-8 and target storage and process isolation remain open. The Increment 2A and RM-7 PARTIAL PASS verdicts remain in effect.
+
 ### 2026-12-30 — Compare CPU runtimes for the pinned YOLOX-S model
 
 - **Files.** Updated `experiments/yolox_adapter.py`, `experiments/run_yolox_trial.py`, `tests/test_yolox_adapter.py`, `tests/test_yolox_loopback.py` and the development handoff. ONNX Runtime CPU 1.23.2 is an explicit experimental selection. OpenCV DNN remains the default. Both use the same verified FP32 weights, image handling, confidence and suppression, host lifecycle and 800 ms result limit.

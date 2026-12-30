@@ -17,12 +17,13 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 import test_detector_input as detector
+from experiments import nanodet_adapter as nano
 from experiments.detector_input import DetectorFrame, LatestFrame
 from experiments.model_adapter import (
     HostState, MAX_FINDINGS, MAX_MEASUREMENTS, ModelResult, ResultFailure, TrustedRegistry,
 )
 from experiments.yolox_adapter import (
-    ARTIFACT_BYTES, ARTIFACT_NAME, COCO, ONNX_RUNTIME, OPENCV, SPEC, Letterbox, _Decoder, _ort_forward, _preprocess,
+    ARTIFACT_BYTES, ARTIFACT_NAME, ARTIFACT_SHA256, COCO, ONNX_RUNTIME, OPENCV, SPEC, Letterbox, _Decoder, _ort_forward, _preprocess,
     bind_yolox,
 )
 
@@ -450,15 +451,23 @@ class YoloxRuntimeTests(unittest.TestCase):
                 self.assertTrue(second.close())
 
     def test_single_and_concurrent_host_cpu_benchmark(self):
+        self.benchmark_hosts(bind_yolox, self.artifact, SPEC, self.backend, ARTIFACT_SHA256)
+
+    @unittest.skipUnless(os.environ.get("LAVN_NANODET_DIR"), "requires pinned NanoDet fixtures")
+    def test_single_and_concurrent_nanodet_cpu_benchmark(self):
+        artifact = Path(os.environ["LAVN_NANODET_DIR"]) / nano.ARTIFACT_NAME
+        self.benchmark_hosts(nano.bind_nanodet, artifact, nano.SPEC, ONNX_RUNTIME, nano.ARTIFACT_SHA256)
+
+    def benchmark_hosts(self, bind, artifact, spec, backend, digest):
         self.assertIsNotNone(detector.psutil)
         for count in (1, 2):
             timed = TrialTimings()
-            registry = TrustedRegistry((bind_yolox(self.artifact, timing=timed.record),), default=SPEC.identifier)
+            registry = TrustedRegistry((bind(artifact, timing=timed.record),), default=spec.identifier)
             with ExitStack() as cleanup:
-                slots = [LatestFrame(f"bench-{i}", SPEC.profile) for i in range(count)]
+                slots = [LatestFrame(f"bench-{i}", spec.profile) for i in range(count)]
                 samples = {slot.camera: delivered(self.cv, self.np, self.directory, name).tobytes()
                            for slot, name in zip(slots, POSITIVES)}
-                hosts = [registry.host(slot, config={"backend": self.backend}) for slot in slots]
+                hosts = [registry.host(slot, config={"backend": backend}) for slot in slots]
                 generations = []
                 for slot, host in zip(slots, hosts):
                     generations.append(slot.begin())
@@ -468,6 +477,9 @@ class YoloxRuntimeTests(unittest.TestCase):
                 self.await_condition(lambda: all(host.state is HostState.READY for host in hosts))
                 meter = detector.Resources()
                 retrieved = defaultdict(list)
+                empty = defaultdict(int)
+                people = defaultdict(int)
+                previous = {}
                 started = monotonic_ns()
                 next_offer, next_sample, sequence = started, started + 3_000_000_000, 0
                 measure = started + 3_000_000_000
@@ -492,9 +504,17 @@ class YoloxRuntimeTests(unittest.TestCase):
                         taken = monotonic_ns()
                         if result is not None and result.inference_completed_ns >= measure and taken < end:
                             self.assertIsNone(result.failure)
+                            self.assertEqual((result.camera, result.model_id, result.model_version, result.activation_id),
+                                             (host.camera, spec.identifier, spec.version, host.activation_id))
+                            identity = (result.reader_generation, result.frame_sequence)
+                            self.assertGreater(identity, previous.get(host.camera, (0, -1)))
+                            previous[host.camera] = identity
                             retrieved[host.camera].append(taken - result.frame_observed_ns)
+                            empty[host.camera] += not result.findings
+                            people[host.camera] += any(f.label == "person" for f in result.findings)
                     sleep(.005)
-                print(json.dumps({"backend": self.backend, "hosts": count, "seconds": seconds, "warmup_s": 3,
+                print(json.dumps({"backend": backend, "model": spec.identifier, "hosts": count,
+                                  "seconds": seconds, "warmup_s": 3,
                                   "opencv_threads": self.cv.getNumThreads(), "opencv": version("opencv-python-headless"),
                                   "numpy": version("numpy"),
                                   "resources": meter.report(seconds)}), flush=True)
@@ -505,6 +525,10 @@ class YoloxRuntimeTests(unittest.TestCase):
                     ages = retrieved[slot.camera]
                     admitted = inputs["admitted"] - prior_inputs[slot.camera].get("admitted", 0)
                     print(json.dumps({"camera": slot.camera, "cold_ms": timed.cold_ms[slot.camera],
+                                      "activation_id": host.activation_id, "model": spec.identifier,
+                                      "version": spec.version, "artifact_sha256": digest,
+                                      "config": dict(host.selection.config), "empty_results": empty[slot.camera],
+                                      "person_results": people[slot.camera],
                                       "admitted_fps": admitted / seconds, "admitted": admitted,
                                       "replaced_input": inputs.get("replaced", 0) -
                                       prior_inputs[slot.camera].get("replaced", 0),

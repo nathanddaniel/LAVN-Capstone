@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P3 Phase 3B Increments 2 and 2A are both PARTIAL PASS. Increment 2A added explicit experimental ONNX Runtime CPU execution for the same YOLOX-S FP32 artifact. In the matched Windows loopback, ONNX Runtime returned 2.32 and 2.33 current results/s per camera versus zero with OpenCV. The experimental target is five per camera within 800 ms. The provisional detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Formal verification and Raspberry Pi testing remain open.
+**Status.** P3 Phase 3B Increment 3 passed Windows feasibility. Two experimental NanoDet CPU instances delivered exactly 300 current results per camera in 60 s within the 800 ms limit. A mixed NanoDet and YOLOX-S assignment also operated through the common host. Increments 2 and 2A retain their PARTIAL PASS verdicts. The provisional detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production model selection, formal verification and Raspberry Pi testing remain open.
 
 **Evidence.** Current behavior is based on the source and tests. The latest timing evidence uses generated media and disposable loopback archives. Earlier physical-camera, VLC, probe and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -31,6 +31,7 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 | [experiments/detector_input.py](../experiments/detector_input.py), [tests/test_detector_input.py](../tests/test_detector_input.py) | Configurable gray8 and RGB24 loopback readers, a single-frame handoff, and generated and opt-in two-camera feasibility tests. |
 | [experiments/model_adapter.py](../experiments/model_adapter.py), [tests/test_model_adapter.py](../tests/test_model_adapter.py) | Trusted adapter contracts, bounded activation and result handling, deterministic lifecycle tests, and an authorized synthetic loopback experiment. |
 | [experiments/yolox_adapter.py](../experiments/yolox_adapter.py), [experiments/run_yolox_trial.py](../experiments/run_yolox_trial.py) | Pinned local OpenCV Zoo YOLOX-S adapter with OpenCV DNN and explicit experimental ONNX Runtime CPU execution, plus equivalence and timed recording trials. |
+| [experiments/nanodet_adapter.py](../experiments/nanodet_adapter.py), [experiments/onnx_cpu.py](../experiments/onnx_cpu.py) | Verified FP32 NanoDet through the trusted registry, with the same CPU session settings as YOLOX-S and model-specific preprocessing and decoding. |
 | [scripts/recording_index.py](../scripts/recording_index.py) | Local SQLite catalog for both cameras, with trusted publication registration, inventory filters, timing updates, and offline and incremental reconciliation. |
 | [scripts/recording_catalog.py](../scripts/recording_catalog.py) | Separate SQLite v2 reader for identity browsing, session-relative matching, and bounded coverage inspection. |
 | [scripts/recording_media.py](../scripts/recording_media.py), [scripts/_recording_media_windows.py](../scripts/_recording_media_windows.py) | Authorized, handle-relative MP4 opening and segment-local seek planning. The native Windows helper opens and verifies children relative to the parent handle. |
@@ -65,6 +66,163 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and live and historical deployment, LAN access, production rolling retention, capture-UTC calibration, audio, inference, events, the integrated dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P3 Phase 3B Increment 3 NanoDet and multi-model compatibility
+
+**Scope.** Windows feasibility for SYS-1 / SYS-2, SYS-3, SYS-4 / DET-3 and NET-2. The existing trusted registry explicitly selects `nanodet` or `yolox-s` per activation. Both use the validated 640 × 360 RGB24 detector delivery at 5 fps, with different native model tensors and the same 800 ms result age limit. The experimental trace reports camera, activation ID, model ID, version, artifact SHA-256, backend and validated configuration. The ordinary host, bounded buffers, generation tracking, recorder, indexer and playback authorization carry both model types. Production capture UTC stays unknown. Raspberry Pi characterization, formal requirements verification and production model selection remain open.
+
+**LM-1 artifact verified.** OpenCV Zoo revision `5bfd47077350a726ad440dd7bd1e1e35e8ebcfb2` publishes `object_detection_nanodet_2022nov.onnx`, 3,800,954 bytes, LFS SHA-256 `4b82da9944b88577175ee23a459dce2e26e6e4be573def65b1055dc2d9720186`. The downloaded FP32 bytes matched both values. The Apache-2.0 package credits Sri Siddarth Chakaravarthy and OpenCV's GSoC 2022 project. The original NanoDet project is by RangiLyu and contributors. The adapter loads the same bytes it checks. [Pinned OpenCV Zoo revision](https://huggingface.co/opencv/object_detection_nanodet/tree/5bfd47077350a726ad440dd7bd1e1e35e8ebcfb2) · [Apache-2.0 license](https://huggingface.co/opencv/object_detection_nanodet/blob/5bfd47077350a726ad440dd7bd1e1e35e8ebcfb2/LICENSE) · [NanoDet upstream project](https://github.com/RangiLyu/nanodet)
+
+**Exported graph.** The inspection used ONNX 1.20.1, typing-extensions 4.15.0 and ml-dtypes 0.5.4 as disposable inspection tools. The file reports PyTorch 1.7, IR 6, standard opset 11, 225 nodes and 158 embedded initializers without external data. The graph declares 159 inputs including those weights. ONNX Runtime exposes the image tensor as the only required input and the weights as 158 overridable initializers. The adapter feeds only that image tensor and reports runtime errors, with the per-initializer warnings suppressed. The old export can constrain constant folding. The pinned graph exported three output levels despite the upstream Python reference listing a fourth stride. The actual six FP32 output tensors are queried and requested by name.
+
+| Tensor | FP32 dimensions | Meaning |
+| --- | --- | --- |
+| `input.1` | [1, 3, 416, 416] | BGR normalized image |
+| `792`, `795` | [1, 2704, 80], [1, 2704, 32] | Stride 8 class probabilities and box logits |
+| `814`, `817` | [1, 676, 80], [1, 676, 32] | Stride 16 class probabilities and box logits |
+| `836`, `839` | [1, 169, 80], [1, 169, 32] | Stride 32 class probabilities and box logits |
+
+**Adapter contract.** Resize with area interpolation into a centered black 416 × 416 letterbox. Convert RGB24 to BGR and subtract (103.53, 116.28, 123.675) then divide by (57.375, 57.12, 58.395). The graph scores the 80 COCO classes directly. The decoder checks the six shapes, FP32 type, finite values and probability bounds. It uses the top class per anchor and at most 1,000 candidates per level. For each box edge it uses the expected value of eight softmax bins times the stride, relative to the stride-grid center. It clips to the tensor, applies the reference's class-agnostic NMS, then undoes the letterbox, clips to the delivered image and rounds outward to half-open pixel edges. The common cap is 16 findings. NanoDet defaults to confidence 0.35 and NMS 0.60. YOLOX-S retains its existing defaults. ONNX Runtime CPU 1.23.2 shares the prior sequential two-intra-op, one-inter-op, spinning-disabled configuration with YOLOX-S, including full graph optimization and disabled provider fallback.
+
+**LM-3 / LM-4 reference and smoke verified.** OpenCV DNN 4.12.0.88 ran the hash-pinned `nanodet.py` and `demo.py` reference on the existing two public portraits and generated 114-gray empty scene. The predeclared limits were two pixels per box edge and 0.001 absolute confidence, with matching labels and counts. All three input blobs matched exactly. Box edges differed by at most one pixel and reported confidences by at most 3.28 × 10⁻⁷. Each expected person spanned the predeclared point and width range. The empty fixture gave zero findings from both. The extra person box on the Collins portrait and secondary tie on the Hopper portrait appeared in both the reference and the adapter.
+
+| NanoDet finding | Reference confidence | Adapter confidence | Adapter delivered edges |
+| --- | ---: | ---: | --- |
+| Collins person | 0.780330122 | 0.780330062 | [144, 8, 393, 354] |
+| Collins extra person box | 0.441838086 | 0.441837788 | [135, 2, 209, 242] |
+| Hopper person | 0.897388577 | 0.897388577 | [163, 10, 473, 353] |
+| Hopper tie | 0.452343404 | 0.452343076 | [299, 251, 341, 311] |
+
+**LM-5 independent person annotations.** Three public-domain NASA images were selected and their visible person boxes annotated before inference. The crew portrait has three people and partial overlap. The quarantine scene has six annotations for the three window-obscured astronauts, the large foreground visitor and two partially visible spectators. Blue Marble is a nonempty negative for people. The sources, byte hashes and delivered boxes are pinned in [the test](../tests/test_nanodet_adapter.py). Images were fitted inside 640 × 360 with common gray padding. Both candidates used CPU ONNX Runtime, confidence 0.35 and NMS IoU 0.60 for this quality comparison. Each used its own suppression semantics. Person findings were sorted by descending confidence and matched once to the highest-IoU unmatched visible person at IoU ≥ 0.50. Other labels were recorded separately because the annotations cover only people. [Apollo 11 crew](https://commons.wikimedia.org/wiki/File:Apollo_11_Crew.jpg) · [Apollo 11 quarantine](https://commons.wikimedia.org/wiki/File:Apollo_11_crew_in_quarantine.jpg) · [Blue Marble](https://commons.wikimedia.org/wiki/File:The_Blue_Marble,_AS17-148-22727.jpg)
+
+| Fixture | Model | Matched / missed / false person findings | Matched IoUs | Other labels |
+| --- | --- | --- | --- | --- |
+| Crew | YOLOX-S | 3 / 0 / 0 | 0.952, 0.974, 0.978 | chair |
+| Crew | NanoDet | 3 / 0 / 0 | 0.898, 0.931, 0.893 | umbrella |
+| Quarantine | YOLOX-S | 3 / 3 / 0 | 0.792, 0.933, 0.652 | tv |
+| Quarantine | NanoDet | 3 / 3 / 2 | 0.931, 0.731, 0.517 | tv |
+| Blue Marble | YOLOX-S | 0 / 0 / 0 | — | orange |
+| Blue Marble | NanoDet | 0 / 0 / 0 | — | vase |
+
+Both missed the left astronaut through the window and the two spectator annotations. NanoDet's unmatched person scores were 0.356 and 0.354. The mean matched IoU was 0.880 for YOLOX-S and 0.817 for NanoDet on six matches each. Blue Marble drew an orange label from YOLOX-S and a vase label from NanoDet, although the scene contains neither object. These nine person annotations provide a feasibility check only. Formal DET-1 / VT-3 remains open.
+
+**Benchmark method.** Windows build 26300, Ryzen 5 7520U (four cores and eight logical processors), Python 3.12.2, FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. The trials ran serially after the default regression. Each isolated process tested one instance and then two instances. A 200 ms offer cadence and three-second warm-up preceded each 28 s measurement. For each live trial, two disposable 1080p20 H.264 RTSP publishers replayed clips of the same public portraits into independent 30 s recording workers and detector readers. A 60 s baseline began three seconds after both readers reached 20 admissions. The 60 s inference window began eight seconds after both hosts were ready and after each completed at least three forwards. Model activation used `nanodet/2022nov-fp32-5bfd470` and `yolox-s/2022nov-fp32`. The mixed trial assigned NanoDet to A and YOLOX-S to B.
+
+Admissions and expiry use counter deltas. Completion counts use monotonic completion timestamps. Current results must have completed and been retrieved within the window and passed the host's 800 ms guard. Both harnesses reject duplicate or regressing frame identities and check result provenance. Positive person results and valid empty results are counted separately. Window boundary counts can differ by one. CPU is sampled process user plus system time divided by the nominal window, with 100% representing one logical processor. Divide by eight for the share of logical host capacity. Working set is peak sampled RSS, with the aggregate calculated as the peak simultaneous sum. Python includes both model instances in dual and live trials. Those shared counters describe the process and cannot be attributed to a single camera. The sampler runs roughly every 500 ms. The Windows monotonic clock resolution rounds some short stages to zero.
+
+**Regression evidence.** The unchanged gate `py -B -m unittest discover -s tests -p test_live_recording_index.py -k test_large_archive_yields_to_live_notifications_and_uses_bounded_work -v` passed in 4.995 s. It used 180 old rows and batch size four, with a 178.33 ms live registration during the 150 ms held probe. Focused discovery passed NanoDet 1/6 (0.043 s), YOLOX-S 3/10 (0.181 s), model adapter 10/11 (0.546 s), detector input 11/13 (1.329 s), recording 18/18 (3.365 s), live index 13/13 (7.681 s) and historical HTTP 14/14 (8.633 s). All focused skips were opt-ins. Full default discovery passed 280/319 in 295.070 s with 34 opt-in and five platform skips. The six NanoDet opt-in fixture and lifecycle cases passed in 2.476 s. The existing YOLOX runtime-equivalence case passed in 3.670 s. Increment 2A's OpenCV YOLOX live performance failure remains in the evidence below.
+
+The final NanoDet and YOLOX functional reruns passed 6/6 in 2.442 s and 7/7 in 8.293 s respectively. The second command used `LAVN_RUN_REAL_MODEL=1`, `LAVN_YOLOX_BACKEND=onnxruntime`, `LAVN_YOLOX_DIR` pointing at the public fixtures and `& $TrialPython -B -m unittest discover -s tests -p test_yolox_adapter.py -v -k YoloxConfigTests -k test_actual_host -k test_ort_initialization -k test_output_validation -k test_public_fixtures`. Full default discovery preceded the final NanoDet version-label edit. NanoDet's final functional and timed trials used the version recorded in this section. AST parsing, whitespace and scope checks passed. The cleanup check found zero remaining measured trial processes and zero disposable loopback fixture directories. Raw logs and pinned public fixtures are under `$env:TEMP/lavn-nanodet-i3`.
+
+**Throughput.** Each row reports counts and rates in its measured window. Camera A and B follow source order. In the mixed trial A ran NanoDet and B ran YOLOX-S.
+
+| Trial model(s) | Window | Camera | Admitted (fps) | Completed (fps) | Current (fps) | Person results | Empty results | Unread replaced | Stale completions | Expired before retrieval | Init ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| YOLOX-S | Single | A | 140 (5.00) | 96 (3.43) | 96 (3.43) | 96 | 0 | 44 | 0 | 0 | 265.0 |
+| YOLOX-S | Dual | A | 140 (5.00) | 65 (2.32) | 65 (2.32) | 65 | 0 | 75 | 0 | 0 | 265.0 |
+| YOLOX-S | Dual | B | 140 (5.00) | 65 (2.32) | 65 (2.32) | 65 | 0 | 75 | 0 | 0 | 265.0 |
+| NanoDet | Single | A | 140 (5.00) | 140 (5.00) | 140 (5.00) | 140 | 0 | 0 | 0 | 0 | 141.0 |
+| NanoDet | Dual | A | 140 (5.00) | 140 (5.00) | 140 (5.00) | 140 | 0 | 0 | 0 | 0 | 63.0 |
+| NanoDet | Dual | B | 140 (5.00) | 140 (5.00) | 140 (5.00) | 140 | 0 | 0 | 0 | 0 | 63.0 |
+| YOLOX-S | Live baseline | A | 299 (4.98) | 0 (0.00) | 0 (0.00) | 0 | 0 | 0 | 0 | 0 | — |
+| YOLOX-S | Live baseline | B | 299 (4.98) | 0 (0.00) | 0 (0.00) | 0 | 0 | 0 | 0 | 0 | — |
+| YOLOX-S | Live inference | A | 299 (4.98) | 144 (2.40) | 144 (2.40) | 144 | 0 | 155 | 0 | 0 | 610.0 |
+| YOLOX-S | Live inference | B | 297 (4.95) | 145 (2.42) | 145 (2.42) | 145 | 0 | 152 | 0 | 0 | 610.0 |
+| NanoDet | Live baseline | A | 300 (5.00) | 0 (0.00) | 0 (0.00) | 0 | 0 | 0 | 0 | 0 | — |
+| NanoDet | Live baseline | B | 300 (5.00) | 0 (0.00) | 0 (0.00) | 0 | 0 | 0 | 0 | 0 | — |
+| NanoDet | Live inference | A | 300 (5.00) | 300 (5.00) | 300 (5.00) | 300 | 0 | 0 | 0 | 0 | 219.0 |
+| NanoDet | Live inference | B | 300 (5.00) | 301 (5.02) | 300 (5.00) | 300 | 0 | 0 | 0 | 0 | 219.0 |
+| Mixed | Live baseline | A | 300 (5.00) | 0 (0.00) | 0 (0.00) | 0 | 0 | 0 | 0 | 0 | — |
+| Mixed | Live baseline | B | 300 (5.00) | 0 (0.00) | 0 (0.00) | 0 | 0 | 0 | 0 | 0 | — |
+| Mixed | Live inference | A | 300 (5.00) | 300 (5.00) | 300 (5.00) | 300 | 0 | 0 | 0 | 0 | 266.0 |
+| Mixed | Live inference | B | 300 (5.00) | 199 (3.32) | 199 (3.32) | 199 | 0 | 100 | 0 | 0 | 266.0 |
+
+**Latency.** Min / median / nearest-rank p95 / max in milliseconds. The completed count supplies the sample size for host service and age at completion. The current count supplies the sample size for age at retrieval. Adapter-stage and host counts may differ by a sample at the boundary.
+
+| Trial model(s) | Window | Camera | Prep | Forward | Post | Host service | Completion age | Retrieval age |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| YOLOX-S | Single | A | 0 / 0 / 16 / 16 | 265 / 281 / 297 / 313 | 0 / 0 / 16 / 16 | 266 / 297 / 313 / 313 | 281 / 390 / 484 / 500 | 281 / 390.5 / 484 / 500 |
+| YOLOX-S | Dual | A | 0 / 0 / 16 / 16 | 328 / 407 / 516 / 562 | 0 / 0 / 16 / 31 | 328 / 421 / 531 / 578 | 375 / 516 / 656 / 734 | 375 / 516 / 672 / 734 |
+| YOLOX-S | Dual | B | 0 / 15 / 16 / 16 | 343 / 406 / 531 / 547 | 0 / 0 / 16 / 16 | 359 / 407 / 547 / 563 | 359 / 532 / 672 / 687 | 375 / 532 / 672 / 687 |
+| NanoDet | Single | A | 0 / 0 / 0 / 16 | 31 / 31 / 32 / 47 | 0 / 0 / 0 / 16 | 31 / 31 / 47 / 47 | 31 / 31 / 47 / 47 | 31 / 32 / 47 / 47 |
+| NanoDet | Dual | A | 0 / 0 / 16 / 16 | 31 / 47 / 78 / 79 | 0 / 0 / 16 / 16 | 31 / 62 / 78 / 109 | 31 / 62 / 78 / 109 | 46 / 62 / 78 / 109 |
+| NanoDet | Dual | B | 0 / 0 / 16 / 16 | 31 / 47 / 63 / 94 | 0 / 0 / 16 / 16 | 31 / 62 / 78 / 94 | 31 / 62 / 78 / 94 | 31 / 62 / 78 / 109 |
+| YOLOX-S | Live inference | A | 0 / 0 / 16 / 16 | 344 / 391 / 453 / 531 | 0 / 0 / 16 / 16 | 359 / 406.5 / 469 / 546 | 375 / 485 / 610 / 672 | 391 / 500 / 625 / 672 |
+| YOLOX-S | Live inference | B | 0 / 0 / 16 / 16 | 343 / 391 / 453 / 485 | 0 / 0 / 16 / 16 | 359 / 406 / 484 / 516 | 359 / 547 / 610 / 750 | 375 / 547 / 610 / 750 |
+| NanoDet | Live inference | A | 0 / 15 / 16 / 31 | 15 / 32 / 63 / 125 | 0 / 0 / 16 / 16 | 31 / 47 / 79 / 140 | 31 / 47 / 79 / 140 | 31 / 47 / 93 / 140 |
+| NanoDet | Live inference | B | 0 / 15 / 16 / 32 | 15 / 31 / 63 / 110 | 0 / 0 / 16 / 16 | 31 / 47 / 79 / 125 | 31 / 47 / 79 / 125 | 31 / 47 / 79 / 125 |
+| Mixed | Live inference | A | 0 / 0 / 16 / 16 | 15 / 31 / 47 / 63 | 0 / 0 / 16 / 16 | 31 / 46 / 47 / 63 | 31 / 46 / 47 / 63 | 31 / 47 / 62 / 63 |
+| Mixed | Live inference | B | 0 / 0 / 16 / 16 | 265 / 296 / 313 / 375 | 0 / 0 / 16 / 32 | 281 / 297 / 328 / 375 | 281 / 391 / 484 / 516 | 281 / 406 / 485 / 516 |
+
+**Resources.** Each entry is CPU as percent of one logical processor / peak sampled working set in MiB. The two entries in a per-camera process column correspond to cameras A and B, respectively.
+
+| Trial model(s) | Window | Samples | Python | Relay | Publisher A / B | Recorder A / B | Detector A / B | Aggregate |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| YOLOX-S | Single | 56 | 190.6 / 215.3 | — | — | — | — | 190.6 / 215.3 |
+| YOLOX-S | Dual | 56 | 348.7 / 358.0 | — | — | — | — | 348.7 / 358.0 |
+| NanoDet | Single | 56 | 35.4 / 105.1 | — | — | — | — | 35.4 / 105.1 |
+| NanoDet | Dual | 56 | 106.3 / 138.4 | — | — | — | — | 106.3 / 138.4 |
+| YOLOX-S | Live baseline | 120 | 6.4 / 57.5 | 4.5 / 38.7 | 1.5 / 21.8 · 1.7 / 21.8 | 1.0 / 23.4 · 1.0 / 23.3 | 13.1 / 43.6 · 13.2 / 43.4 | 42.3 / 272.4 |
+| YOLOX-S | Live inference | 120 | 361.8 / 365.7 | 5.2 / 39.0 | 1.3 / 21.8 · 1.3 / 22.1 | 1.0 / 23.4 · 1.1 / 23.3 | 16.0 / 49.7 · 15.5 / 46.4 | 403.3 / 590.4 |
+| NanoDet | Live baseline | 120 | 6.9 / 56.8 | 4.8 / 38.5 | 1.6 / 21.7 · 1.6 / 21.9 | 0.8 / 23.4 · 1.2 / 23.4 | 12.1 / 43.5 · 11.8 / 43.7 | 40.7 / 272.4 |
+| NanoDet | Live inference | 120 | 83.4 / 143.0 | 4.1 / 39.0 | 1.1 / 21.8 · 1.2 / 21.9 | 0.8 / 23.4 · 0.9 / 23.3 | 10.9 / 43.4 · 11.1 / 43.6 | 113.5 / 357.0 |
+| Mixed | Live baseline | 120 | 3.5 / 57.8 | 2.6 / 39.0 | 0.6 / 21.8 · 0.8 / 21.8 | 0.4 / 23.4 · 0.3 / 23.4 | 4.8 / 43.6 · 4.6 / 43.5 | 17.6 / 272.8 |
+| Mixed | Live inference | 120 | 223.4 / 253.4 | 4.6 / 38.6 | 1.4 / 21.7 · 1.8 / 21.8 | 0.7 / 23.4 · 0.7 / 23.5 | 9.3 / 43.5 · 9.1 / 43.5 | 251.1 / 468.5 |
+
+**NanoDet change against matched YOLOX-S.** Deltas below use the unrounded rates and latencies. Aggregate CPU was 81.4% lower in the single-instance window, 69.5% lower in the dual-instance window and 71.9% lower in live dual inference. Corresponding peak simultaneous working sets fell 51.2%, 61.3% and 39.5%. The finite sample and repeated still scenes limit generalization to active surveillance and different host hardware.
+
+| Window and camera | Completed fps | Current fps | Median forward ms | Median host service ms |
+| --- | --- | --- | --- | --- |
+| Single A | +1.57 (+45.8%) | +1.57 (+45.8%) | -250.0 (-89.0%) | -266.0 (-89.6%) |
+| Dual A | +2.68 (+115.4%) | +2.68 (+115.4%) | -360.0 (-88.5%) | -359.0 (-85.3%) |
+| Dual B | +2.68 (+115.4%) | +2.68 (+115.4%) | -359.0 (-88.4%) | -345.0 (-84.8%) |
+| Live inference A | +2.60 (+108.3%) | +2.60 (+108.3%) | -359.0 (-91.8%) | -359.5 (-88.4%) |
+| Live inference B | +2.60 (+107.6%) | +2.58 (+106.9%) | -360.0 (-92.1%) | -359.0 (-88.4%) |
+
+**Live outcome.** NanoDet met LM-9 with exactly 300 current person results per camera in 60 s at 300 admissions each. It replaced zero unread frames and expired zero results before retrieval. Camera B had 301 completions by the finish-timestamp definition and 300 retrievals counted in the window. Its host counter delta was 300 completions and 300 retrievals. The boundary difference does not contribute an extra current result. Maximum retrieval ages were 140 ms and 125 ms, respectively, under the unchanged 800 ms guard. Throughput in this five-fps experiment was limited by the supplied cadence. The live YOLOX-S baseline admitted 299 and 297 frames and replaced 155 and 152 unread inputs. Its 391 ms median forward still exceeded the 200 ms admission interval. With mixed assignments NanoDet maintained 300 current results and YOLOX-S delivered 199. All counted results contained a person finding.
+
+**Integration verified on disposable loopback.** The two-model YOLOX-S, two-model NanoDet and mixed trials passed in 152.573, 148.980 and 149.200 seconds respectively. Each camera indexed two finalized segments per window. Inference-window publication spacing was within 34 s for each camera in all three trials. Each run strictly decoded eight exports and checked H.264 at 1920 × 1080 and 18–22 fps. Each recorder retained its original process through the measured windows. Historical ranges returned 401 before sign-in and 206 with the MP4 signature after sign-in, while inference was still running. Each reader admitted within the 4–6 fps NET-2 baseline in both windows. Input and output slots stayed bounded and the test checked monotonic result identities, camera and activation provenance and unknown capture UTC. After interrupting camera A, its reader generation advanced from 1 to 3 and completed new forwards, while camera B remained on generation 2 and kept completing inferences. The NanoDet held-forward test separately verified actual old-generation result rejection. Missing and substituted artifact, injected initialization and malformed output tests exercised failure and same-camera capacity recovery. Native forward calls retain cooperative cancellation semantics and may outlast the requested join. These trials provide no target-device process-isolation evidence.
+
+| Gate | Windows feasibility verdict |
+| --- | --- |
+| LM-1 | **PASS.** Verified FP32 artifact provenance, size, SHA-256, Apache-2.0 license, graph metadata and CPU session compatibility. |
+| LM-2 | **PASS.** Explicit registry selection uses the existing host. The host rejects incompatible detector slots and the adapter rejects unsupported settings. |
+| LM-3 | **PASS.** Input blobs match exactly, with reference boxes within one pixel and confidence deltas inside the predeclared tolerance. |
+| LM-4 | **PASS.** Both expected people found and no findings in the empty fixture. The additional Collins box and Hopper tie were recorded. |
+| LM-5 | **PASS.** Reported matched and missed annotations, false person findings, other labels and localization with pinned public fixtures. |
+| LM-6 | **PASS.** The mixed live trial verified isolated camera/model/activation identities at 300 and 199 current person results. |
+| LM-7 | **PASS.** Invalid artifacts, initialization failure, malformed output, generation invalidation and cooperative cleanup verified. |
+| LM-8 | **PASS.** Matched single, dual and live trials measured counts, latencies and sampled resources under the previous CPU limits. |
+| LM-9 | **PASS.** Both NanoDet cameras delivered exactly 300 current results in 60 s while staying inside 800 ms. |
+| LM-10 | **PASS.** Recording, indexing, strict decode and authorized playback passed in all live assignments. Default and focused regressions passed with declared skips. |
+
+**Verdict.** Increment 3 passes Windows feasibility. Advance NanoDet to provisional model-selection evaluation and model-dependent operating-profile configuration. Measure useful throughput and detection quality on Raspberry Pi before selecting the production default. Keep the 5 ± 1 fps formal NET-2 baseline and the 800 ms experimental freshness limit. Formal DET-1 / VT-3, DET-3 / VT-4, SEC-2 / VT-8, Raspberry Pi performance and storage, and physical-camera and capture-UTC verification remain open. RM-7 remains a PARTIAL PASS and production automatic retention is disabled.
+
+**Reproduction.** Use the isolated Python 3.12.2 environment and exact dependency pins in Increment 2A below, including ONNX Runtime CPU 1.23.2, NumPy 2.2.6, OpenCV Headless 4.12.0.88 and psutil 7.2.2. Use the public YOLOX fixture directory from Increment 2. FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0 must be on PATH for live trials. Chrome and Node enable the existing browser regression. Download the additional artifacts manually to a disposable directory. Runtime code loads local files only.
+
+```powershell
+$YoloDir = Join-Path $env:TEMP 'lavn-yolox-2022nov'
+$NanoDir = Join-Path $env:TEMP 'lavn-nanodet-i3'
+$TrialPython = Join-Path $env:TEMP 'lavn-yolox-2a/venv/Scripts/python.exe'
+New-Item -ItemType Directory -Force $NanoDir | Out-Null
+$Zoo = 'https://huggingface.co/opencv/object_detection_nanodet/resolve/5bfd47077350a726ad440dd7bd1e1e35e8ebcfb2'
+foreach ($TrialFile in @('object_detection_nanodet_2022nov.onnx', 'nanodet.py', 'demo.py', 'LICENSE')) {
+    curl.exe -fLsS "$Zoo/$TrialFile" -o "$NanoDir/$TrialFile"
+    if ($LASTEXITCODE) { throw "Acquisition failed for $TrialFile" }
+}
+curl.exe -fLsS 'https://upload.wikimedia.org/wikipedia/commons/3/3d/Apollo_11_Crew.jpg' -o "$NanoDir/apollo-crew.jpg"
+curl.exe -fLsS 'https://upload.wikimedia.org/wikipedia/commons/a/af/Apollo_11_crew_in_quarantine.jpg' -o "$NanoDir/apollo-quarantine.jpg"
+curl.exe -fLsS 'https://upload.wikimedia.org/wikipedia/commons/thumb/7/70/The_Blue_Marble%2C_AS17-148-22727.jpg/500px-The_Blue_Marble%2C_AS17-148-22727.jpg' -o "$NanoDir/blue-marble.jpg"
+Get-FileHash -Algorithm SHA256 "$NanoDir/object_detection_nanodet_2022nov.onnx"
+py -B -m unittest discover -s tests -v
+& $TrialPython -B -m experiments.run_yolox_trial quality $YoloDir --nanodet-directory $NanoDir
+& $TrialPython -B -m experiments.run_yolox_trial equivalence $YoloDir
+& $TrialPython -B -m experiments.run_yolox_trial yolox-isolated $YoloDir --backend onnxruntime
+& $TrialPython -B -m experiments.run_yolox_trial nanodet-isolated $YoloDir --nanodet-directory $NanoDir
+& $TrialPython -B -m experiments.run_yolox_trial live $YoloDir --backend onnxruntime
+& $TrialPython -B -m experiments.run_yolox_trial nanodet-live $YoloDir --nanodet-directory $NanoDir
+& $TrialPython -B -m experiments.run_yolox_trial mixed-live $YoloDir --nanodet-directory $NanoDir
+```
 
 ### P3 Phase 3B Increment 2A matched CPU inference runtime comparison
 
@@ -1456,10 +1614,10 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | P3 Phase 3B — Compare a lighter or quantized CPU candidate in a separate increment. | Evaluate a genuinely lighter or quantized model on the same controlled fixture and check the accuracy trade-off. Measure forward latency, current results at the 800 ms limit, detector admission and recorder/index continuity. Compare against the Increment 2A baseline and measure sustainable operating cadence on the target hardware before selecting a default. |
+| 1 | P3 Phase 3B — Evaluate provisional model selection and model-dependent operating profiles. | Take NanoDet into target-hardware testing alongside the known YOLOX-S baseline. Check useful throughput, localization and false detections with more varied scenes while recording and indexing. Measure sustainable sampling rates on the Pi and resolve the quality trade-off before choosing a production default. |
 | 2 | Deploy on the Raspberry Pi 5 and verify physical recovery. | Check camera profiles, ONVIF discovery, 1080p feasibility, and POSIX SIGTERM cleanup. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 3 | Verify retention capacity and relay isolation on the target. | Measure actual bitrate, usable storage, buffered and staged growth, and write endurance. Establish operating headroom and validate least-privilege deployment. Evaluate safe POSIX deletion and power-loss recovery on disposable target storage as separate work before any production activation or formal VT-6. |
 | 4 | Revisit source timing when authorized camera and target testing are available. | Characterize sender clock and exposure-to-encoder delay with a synchronized optical reference. Use a packet audit hook or trace only if a capture-time requirement justifies it. |
 | 5 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** Evaluate one genuinely lighter or quantized candidate. Retain ONNX Runtime as an experimental comparator and keep the pinned FP32 YOLOX-S results as a reference. The tested FP32 YOLOX-S configuration falls short as a CPU default-model candidate. The future setup wizard should offer a recommended default and compatible user-selected models. Choose sampling cadence based on measured model and hardware capacity while preserving the formal NET-2 baseline. Classical motion detection remains optional. Raspberry Pi inference, storage behavior and process isolation, physical-camera recovery, formal detection accuracy and security verification remain open.
+**Next milestone.** Evaluate NanoDet for provisional selection and configure per-model operating profiles using measured target-hardware capacity. Preserve the pinned YOLOX-S results as a reference. The future setup wizard should offer a recommended default and compatible user-selected models. Preserve the formal NET-2 baseline. Classical motion detection remains optional. Raspberry Pi inference, storage behavior and process isolation, physical-camera recovery, formal detection accuracy and security verification remain open.

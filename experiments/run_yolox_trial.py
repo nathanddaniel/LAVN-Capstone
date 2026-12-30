@@ -1,4 +1,4 @@
-"""Run the disposable YOLOX experiments with a process-level deadline."""
+"""Run the disposable detector experiments with a process-level deadline."""
 
 import argparse
 import os
@@ -11,25 +11,45 @@ import sys
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("trial", choices=("runtime", "equivalence", "live"))
+    parser.add_argument("trial", choices=("runtime", "equivalence", "live", "quality", "yolox-isolated",
+                                          "nanodet-isolated", "nanodet-live", "mixed-live"))
     parser.add_argument("fixture_directory", type=Path)
     parser.add_argument("--backend", choices=("opencv", "onnxruntime"), default="opencv")
+    parser.add_argument("--nanodet-directory", type=Path)
     args = parser.parse_args()
     pattern, opt_in, seconds = {
         "runtime": ("test_yolox_adapter.py", "LAVN_RUN_REAL_MODEL", 100),
         "equivalence": ("test_yolox_adapter.py", "LAVN_RUN_REAL_MODEL", 40),
         "live": ("test_yolox_loopback.py", "LAVN_RUN_YOLOX_LIVE", 245),
+        "quality": ("test_nanodet_adapter.py", "LAVN_RUN_NANODET", 60),
+        "yolox-isolated": ("test_yolox_adapter.py", "LAVN_RUN_REAL_MODEL", 100),
+        "nanodet-isolated": ("test_yolox_adapter.py", "LAVN_RUN_REAL_MODEL", 100),
+        "nanodet-live": ("test_yolox_loopback.py", "LAVN_RUN_YOLOX_LIVE", 245),
+        "mixed-live": ("test_yolox_loopback.py", "LAVN_RUN_YOLOX_LIVE", 245),
     }[args.trial]
-    if args.trial == "live":
+    if args.trial.endswith("live"):
         missing = [tool for tool in ("ffmpeg", "ffprobe", "mediamtx") if not shutil.which(tool)]
         if missing:
             parser.error("missing loopback tools on PATH: " + ", ".join(missing))
     env = dict(os.environ, LAVN_YOLOX_DIR=str(args.fixture_directory.resolve()), LAVN_YOLOX_BACKEND=args.backend)
+    if args.trial in ("quality", "nanodet-isolated", "nanodet-live", "mixed-live"):
+        if args.nanodet_directory is None:
+            parser.error("--nanodet-directory is required for this trial")
+        env["LAVN_NANODET_DIR"] = str(args.nanodet_directory.resolve())
     env[opt_in] = "1"
     command = [sys.executable, "-u", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", pattern, "-v"]
     if args.trial == "equivalence":
         env["LAVN_RUN_YOLOX_EQUIVALENCE"] = "1"
-        command.extend(("-k", "test_matched_fixture_equivalence"))
+    selection = {
+        "equivalence": "test_matched_fixture_equivalence",
+        "live": "test_two_real_models_with_recording",
+        "yolox-isolated": "test_single_and_concurrent_host_cpu_benchmark",
+        "nanodet-isolated": "test_single_and_concurrent_nanodet_cpu_benchmark",
+        "nanodet-live": "test_two_nanodet_models_with_recording",
+        "mixed-live": "test_mixed_models_with_recording",
+    }.get(args.trial)
+    if selection is not None:
+        command.extend(("-k", selection))
     windows = os.name == "nt"
     child = subprocess.Popen(
         command,
@@ -44,7 +64,7 @@ def main():
             else:
                 os.killpg(child.pid, signal.SIGKILL)
         child.wait(timeout=5)
-        print("Disposable YOLOX trial stopped before completion.", file=sys.stderr)
+        print("Disposable detector trial stopped before completion.", file=sys.stderr)
         return 124
 
 

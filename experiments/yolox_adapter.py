@@ -8,6 +8,7 @@ from time import monotonic_ns
 
 from .detector_input import DetectorProfile, ImageFormat
 from .model_adapter import Box, Finding, FindingKind, MAX_FINDINGS, ModelSpec
+from .onnx_cpu import cpu_session, tensor_contract
 
 
 ARTIFACT_NAME = "object_detection_yolox_2022nov.onnx"
@@ -76,24 +77,10 @@ def _opencv_forward(cv, np, artifact):
 
 
 def _ort_forward(artifact):
-    import onnxruntime as ort
-
-    provider = "CPUExecutionProvider"
-    if provider not in ort.get_available_providers():
-        raise ValueError("ONNX Runtime CPU execution provider is unavailable")
-    options = ort.SessionOptions()
-    options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    options.intra_op_num_threads = 2
-    options.inter_op_num_threads = 1
-    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-    options.add_session_config_entry("session.inter_op.allow_spinning", "0")
-    session = ort.InferenceSession(artifact, sess_options=options, providers=[provider], enable_fallback=False)
-    if session.get_providers() != [provider]:
-        raise ValueError("expected only the ONNX Runtime CPU execution provider")
+    session = cpu_session(artifact)
     for nodes, name, shape in ((session.get_inputs(), INPUT_NAME, INPUT_SHAPE),
                                (session.get_outputs(), OUTPUT_NAME, OUTPUT_SHAPE)):
-        if [(node.name, tuple(node.shape), node.type) for node in nodes] != [(name, shape, "tensor(float)")]:
+        if tensor_contract(nodes) != ((name, shape, "tensor(float)"),):
             raise ValueError("incompatible YOLOX graph input or output")
     if session.get_overridable_initializers():
         raise ValueError("unexpected overridable YOLOX graph initializers")

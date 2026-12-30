@@ -19,7 +19,8 @@ from test_yolox_adapter import POSITIVES, TrialTimings, delivered, distribution,
 from camera_config import Camera
 from experiments.detector_input import DetectorReader, InputState, LatestFrame
 from experiments.model_adapter import HostState, MAX_MEASUREMENTS, TrustedRegistry
-from experiments.yolox_adapter import ARTIFACT_NAME, SPEC, bind_yolox
+from experiments import nanodet_adapter as nano
+from experiments import yolox_adapter as yolox
 import ingest_cameras as ingest
 from live_recording_index import LiveRecordingIndex
 import recording
@@ -52,16 +53,36 @@ class YoloxLoopbackTests(unittest.TestCase):
         return clip
 
     def test_two_real_models_with_recording_index_and_authorized_ranges(self):
+        self.run_live((yolox.SPEC.identifier,) * 2, trial_backend())
+
+    @unittest.skipUnless(os.environ.get("LAVN_NANODET_DIR"), "requires pinned NanoDet fixtures")
+    def test_two_nanodet_models_with_recording_index_and_authorized_ranges(self):
+        self.run_live((nano.SPEC.identifier,) * 2, yolox.ONNX_RUNTIME)
+
+    @unittest.skipUnless(os.environ.get("LAVN_NANODET_DIR"), "requires pinned NanoDet fixtures")
+    def test_mixed_models_with_recording_index_and_authorized_ranges(self):
+        self.run_live((nano.SPEC.identifier, yolox.SPEC.identifier), yolox.ONNX_RUNTIME)
+
+    def run_live(self, model_ids, backend):
         self.assertIsNotNone(detector.psutil)
         cv, np, directory = local_runtime()
-        backend = trial_backend()
         cameras = detector.CAMERAS
         clips = {camera: self.build_clip(cv, np, directory, name) for camera, name in zip(cameras, POSITIVES)}
-        slots = {camera: LatestFrame(camera, SPEC.profile) for camera in cameras}
         timed = TrialTimings()
-        registry = TrustedRegistry((bind_yolox(directory / ARTIFACT_NAME, timing=timed.record),),
-                                   default=SPEC.identifier)
-        hosts = {camera: registry.host(slot, config={"backend": backend}) for camera, slot in slots.items()}
+        factories = [yolox.bind_yolox(directory / yolox.ARTIFACT_NAME, timing=timed.record)]
+        digests = {yolox.SPEC.identifier: yolox.ARTIFACT_SHA256}
+        if nano.SPEC.identifier in model_ids:
+            from pathlib import Path
+            factories.append(nano.bind_nanodet(Path(os.environ["LAVN_NANODET_DIR"]) / nano.ARTIFACT_NAME,
+                                               timing=timed.record))
+            digests[nano.SPEC.identifier] = nano.ARTIFACT_SHA256
+        registry = TrustedRegistry(tuple(factories), default=yolox.SPEC.identifier)
+        config = {"backend": backend}
+        assignments = dict(zip(cameras, model_ids))
+        slots = {camera: LatestFrame(camera, registry.select(model_id, config).spec.profile)
+                 for camera, model_id in assignments.items()}
+        hosts = {camera: registry.host(slot, assignments[camera], config) for camera, slot in slots.items()}
+        self.assertEqual(len({host.activation_id for host in hosts.values()}), len(hosts))
         publications = {camera: deque(maxlen=64) for camera in cameras}
         stop = Event()
         lock = Lock()
@@ -99,7 +120,8 @@ class YoloxLoopbackTests(unittest.TestCase):
                 return None
             self.assertIsNone(result.failure)
             actual = result.camera, result.model_id, result.model_version, result.activation_id, result.image
-            self.assertEqual(actual, (camera, SPEC.identifier, SPEC.version, host.activation_id, shape))
+            spec = host.selection.spec
+            self.assertEqual(actual, (camera, spec.identifier, spec.version, host.activation_id, shape))
             self.assertIsNone(result.capture_utc)
             self.assertIsNone(result.source_pts)
             self.assertIsNone(result.source_time_base)
@@ -171,6 +193,7 @@ class YoloxLoopbackTests(unittest.TestCase):
                                   "completed_fps": len(completed) / 60, "current_result_fps": len(rows) / 60,
                                   "meets_live_target": len(rows) >= 5 * 60 if active else None,
                                   "person_results": person_count, "replaced_input": delta["replaced"],
+                                  "empty_results": sum(not result.findings for result, _ in rows),
                                   "expired_before_retrieval": host_counts.get("discarded_before_retrieval", 0) -
                                   prior_hosts[camera]["discarded_before_retrieval"],
                                   "host_counters": Counter(host_counts) - prior_hosts[camera],
@@ -221,6 +244,11 @@ class YoloxLoopbackTests(unittest.TestCase):
                         host.start()
                         cleanup.callback(host.close)
                     self.wait(lambda: all(h.state is HostState.READY for h in hosts.values()), "both hosts ready")
+                    print(json.dumps({"activations": [
+                        {"camera": h.camera, "activation_id": h.activation_id, "model": h.selection.spec.identifier,
+                         "version": h.selection.spec.version, "config": dict(h.selection.config),
+                         "artifact_sha256": digests[h.selection.spec.identifier]} for h in hosts.values()
+                    ]}), flush=True)
                     sleep(8)
                     self.assertTrue(all(h.telemetry()[0].get("completed", 0) >= 3 for h in hosts.values()))
                     print(json.dumps({"warmup_s_after_ready": 8,
