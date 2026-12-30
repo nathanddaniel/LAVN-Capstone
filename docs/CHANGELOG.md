@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-30 — Benchmark the first real YOLOX-S adapter
+
+- **Files.** Added `experiments/yolox_adapter.py`, `experiments/run_yolox_trial.py`, `tests/test_yolox_adapter.py` and `tests/test_yolox_loopback.py`. Updated the development handoff and changelog.
+- **Decision and evidence.** Bound the pinned OpenCV Zoo FP32 artifact through the existing trusted registry and used an isolated OpenCV DNN CPU runtime. Both predeclared public-image person detections and the empty scene matched the independent reference. Single and dual Windows host trials showed that the forward pass dominated service time. In the dual live run, both hosts completed 65 forwards in 60 seconds and neither returned a current result at 800 ms. Detector admission remained at 5.00 and 4.95 fps. Each recorder indexed two segments during inference, and both passed authenticated historical range retrieval and strict H.264 export validation.
+- **Verification.** The unchanged pre-change archive gate passed in 5.433 s. The final YOLOX runtime suite passed six tests and the synthetic adapter suite passed 11. The default Windows regression passed 278 of 307 in 358.077 s with 29 declared skips, including five new model opt-ins. The mixed-rate detector case observed 8.83 fps during overlapping regression activity and passed on an isolated repeat at 10.0 fps. The actual-model loopback failed only its current-person condition after verifying recording, playback and source recovery. Syntax, whitespace, production-scope and fixture cleanup checks passed.
+- **Traceability and follow-up.** P3 Phase 3B Increment 2 is a PARTIAL PASS for Windows feasibility. The five-current-results/s target failed for both cameras. Prioritize one scoped CPU performance correction and repeat the matched recording and inference benchmark. Formal NET-2 / VT-2, DET-1 / VT-3, DET-3 / VT-4, physical cameras and Raspberry Pi performance remain open. Production capture UTC stays unknown and RM-7 remains PARTIAL PASS.
+
 ### 2026-12-29 — Verify the common model adapter and lifecycle with trusted fixtures
 
 - **Files.** Added `experiments/model_adapter.py` and `tests/test_model_adapter.py`. Updated the development handoff and changelog.
