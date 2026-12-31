@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P3 Phase 3C Increment 1 passed Windows feasibility for bounded event confirmation. The standalone policy verified current-result provenance, temporal confirmation and separate negative, unavailable and lifecycle closures on two disposable loopback cameras. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production model selection, formal verification and Raspberry Pi testing remain open.
+**Status.** P3 Phase 3C Increment 2 passed Windows feasibility for idempotent local event persistence and explicit restart recovery. Increment 1 retains its PASS for bounded event confirmation. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production model selection, formal verification and Raspberry Pi testing remain open.
 
 **Evidence.** Current behavior is based on the source and tests. The latest timing evidence uses generated media and disposable loopback archives. Earlier physical-camera, VLC, probe and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -32,6 +32,7 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 | [experiments/model_adapter.py](../experiments/model_adapter.py), [tests/test_model_adapter.py](../tests/test_model_adapter.py) | Trusted adapter contracts, bounded activation and result handling, deterministic lifecycle tests, and an authorized synthetic loopback experiment. |
 | [experiments/model_selection.py](../experiments/model_selection.py), [tests/test_model_selection.py](../tests/test_model_selection.py) | Host-bound real-model registry with provisional NanoDet selection, explicit alternatives and negotiated detector profiles. |
 | [experiments/event_confirmation.py](../experiments/event_confirmation.py), [tests/test_event_loopback.py](../tests/test_event_loopback.py) | Bounded temporal event policy over current model results and a disposable two-camera live integration fixture. |
+| [experiments/event_persistence.py](../experiments/event_persistence.py), [tests/test_event_persistence.py](../tests/test_event_persistence.py) | Isolated SQLite transitions, bounded idempotent delivery, explicit terminated-run recovery and process-crash verification. |
 | [experiments/yolox_adapter.py](../experiments/yolox_adapter.py), [experiments/run_yolox_trial.py](../experiments/run_yolox_trial.py) | Pinned local OpenCV Zoo YOLOX-S adapter with OpenCV DNN and explicit experimental ONNX Runtime CPU execution, plus equivalence and timed recording trials. |
 | [experiments/nanodet_adapter.py](../experiments/nanodet_adapter.py), [experiments/onnx_cpu.py](../experiments/onnx_cpu.py) | Verified FP32 NanoDet through the trusted registry, with the same CPU session settings as YOLOX-S and model-specific preprocessing and decoding. |
 | [scripts/recording_index.py](../scripts/recording_index.py) | Local SQLite catalog for both cameras, with trusted publication registration, inventory filters, timing updates, and offline and incremental reconciliation. |
@@ -68,6 +69,85 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and live and historical deployment, LAN access, production rolling retention, capture-UTC calibration, audio, inference, events, the integrated dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P3 Phase 3C Increment 2 idempotent event persistence and restart recovery
+
+**Experimental storage.** `experiments/event_persistence.py` opens an explicitly supplied trusted disposable path through stdlib SQLite. The event file uses application ID `0x4C564E45`, schema version 1, strict tables, DELETE rollback journaling, foreign keys, and `synchronous=FULL`. The opener checks both schema IDs and the expected table and index definitions. An existing incompatible file fails closed. This is a separate database from the recording index.
+
+| Object | Contract |
+| --- | --- |
+| `collector_runs` | A unique 32-hex run ID with active, recovering or retired state. A partial unique index admits one active or recovering owner across connections. |
+| `events` | An event ID primary key, run foreign key, camera ID, unique confirmation ID and immutable confirmation payload. One nullable terminal slot stores either an observed closure or the administrative recovery timestamp. |
+| Open-event index | The partial index on run ID and event ID supports ordered recovery without scanning committed terminal events. |
+
+Confirmation IDs are `<event_id>:confirmed` and terminal IDs are `<event_id>:terminal`. Encoded payloads hold the exact model/version/activation/generation and rule, first qualifying evidence, confirming evidence and decision time. A recorded terminal retains the latest qualifying evidence, original-domain decision time and reason. Evidence preserves integer observation and completion times and the exact optional presentation timestamp and rational numerator/denominator. Validation checks event and collector IDs, evidence ordering, rule timing, SQLite-sized ranges and immutable-field equality. Capture UTC remains unknown. Retried deliveries use the original transition object and carry no current inference-age check.
+
+**Transactions and delivery.** Each write uses a short `BEGIN IMMEDIATE` transaction. A first delivery acknowledges applied after commit. An exact replay returns already-applied, including on a new connection. A conflicting payload, orphan closure or terminal overwrite returns conflict. Malformed transitions return invalid. Busy and unavailable storage are separate outcomes. Two connections operating for the same run can redeliver an existing transition. The caller must create a fresh run identity for each collector lifetime and use one collector per database. Opening a connection neither claims ownership nor invokes recovery.
+
+The collector's `EventDelivery` retains at most two immutable transitions in order. It tries each transition at most three times with a 50 ms SQLite busy setting and two possible 25 ms retry waits. Native Windows lock waits can exceed the configured SQLite interval. An exhausted or permanent failure halts collection explicitly with the current transition and any unattempted remainder still held. Committed rows support idempotent replay after a lost acknowledgment. An in-memory transition that never committed can be lost if the collector process dies. Recorder, indexer and inference workers have separate lifecycles and do not use the event connection.
+
+**Explicit recovery.** The trusted caller must know a named run has terminated before calling `recover_terminated`. At most 32 open events are recovered per transaction. If work remains, the old run is fenced in recovering state, which prevents new ownership and writes from that run until recovery commits its last batch. Recovering preserves the existing stable event ID and all confirmation evidence. It occupies the terminal slot with an administrative UTC timestamp and leaves the original-domain closure time and evidence unknown. The interrupted state remains distinguishable from negative clearance. A repeated finished recovery is already-applied, and a later collector can confirm a distinct event in its own timing domain. No timestamp comparison across runs is needed.
+
+**Pre-change gate.** The unchanged `py -B -m unittest discover -s tests -p test_live_recording_index.py -k test_large_archive_yields_to_live_notifications_and_uses_bounded_work -v` passed in 4.330 s before edits. The 180-row archive fixture used batches of four and registered live footage in 246.62 ms during the 150 ms held probe.
+
+**Fault injection.** The deterministic fixture rejects conflicting exact IDs, immutable-field changes, malformed ranges and orphan terminal deliveries. It checks both confirmation and terminal rollback by denying the SQL commit and retrying after rollback. Two connections race the same confirmation and terminal, with one applied and one already-applied outcome in each race. A lost-acknowledgment fixture returns a temporary failure after an actual commit and verifies that the original pending object replays successfully. Another fixture holds a native SQLite write lock through all three attempts, checks explicit halt with both pending transitions retained, and verifies that the blocked terminal write left the event open.
+
+| Interrupted subprocess | Controlled boundary | Reopened outcome |
+| --- | --- | --- |
+| Confirmation before commit | SQLite COMMIT trace handshake, then parent termination | No event row. Resubmission commits successfully. |
+| Confirmation after commit | Committed handshake before delivery acknowledgment, then parent termination | Exact replay is already applied. The unresolved confirmation is eligible for explicit recovery under the original run ID. |
+| Terminal before commit | SQLite COMMIT trace handshake, then parent termination | The prior confirmation remains open. Terminal resubmission commits successfully. |
+
+Each abrupt termination had a nonzero process exit and a bounded handshake. Both SQLite `integrity_check` and `foreign_key_check` passed on reopen and after replay or recovery. The bounded recovery case checks the ownership fence, multi-batch idempotence and a separately confirmed event in a new, numerically earlier monotonic clock domain. These are process-termination and transaction rollback tests. Physical power-loss behavior, target storage and cross-process liveness detection remain open.
+
+**Focused regression.** Individual `py -u -B -m unittest discover -s tests -p <pattern> -v` runs passed event confirmation 11/11 (0.003 s), persistence 10/10 (1.414 s), common model host 10/11 (0.533 s), selection 4/4 (0.023 s), detector input 11/13 (1.241 s), recording 18/18 (3.086 s), recording index 22/22 (2.851 s), live index 13/13 (6.389 s), and historical HTTP 14/14 (7.963 s). The focused skips were opt-ins. The focused recording index recheck measured 165.95 ms live registration during the 150 ms held probe. The original event-confirmation opt-in passed unchanged in 66.019 s. The first persistence loopback stopped at readback in 62.395 s because the test referenced the recording store where it intended to read the event store. The test now uses distinct store variables.
+
+**Default and final focused verification.** Windows default discovery passed 305/349 in 297.909 s with 39 declared opt-in skips and five platform skips. It ran separately from either opt-in loopback. The final persistence rerun passed 10/10 in 1.399 s, including confirmation of fresh evidence through a new engine after recovering the terminated run. The check used Python 3.12.2 and SQLite 3.43.1.
+
+**Corrected live rerun.** The persistence loopback reran with the same assertions after fixing the fixture variable and passed in 97.091 s. Two marked synthetic 1080p20 publishers fed separate recorders, detector workers and trusted scripted model hosts on Windows build 26300, Ryzen 5 7520U, FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. Each camera admitted 50 marked frames in the 10 s consumer sample. Camera A stored four confirmations and closed for valid clearance, source invalidation, context replacement and final source invalidation respectively. Camera B stored one confirmation and closed for unavailable evidence after a host failure. Stored provenance and terminal rows matched the original transitions. Eleven exact replays produced no duplicate rows.
+
+The separate contention phase held the event database's reserved writer lock while both existing recorder processes finalized and indexed one new recording each. The observed wait for both publications under that lock was 29.761 s. Both detectors and inference hosts also advanced while the lock was held. An event replay encountered one busy response. The test released the lock during the retry wait and the same object returned already-applied after 147.495 ms. Both recorders retained their original processes. The six exports from before and during the lock passed strict decoding, and historical ranges returned 401 before sign-in and 206 with the MP4 signature after sign-in for both cameras. Integrity and foreign-key checks passed after the replay.
+
+| Measurement | Observed result |
+| --- | --- |
+| Stored confirmations / terminals | 5 / 5 |
+| Persistence attempt outcomes | 10 applied, 11 already applied, 1 busy |
+| Apply call latency across 22 attempts, min / median / p95 / max | 0.165 / 1.963 / 5.671 / 121.292 ms |
+| Settled event database file | 36,864 bytes |
+| Focused contention with deterministic release, then exhausted three-attempt retry | 104.7 ms and 340.4 ms respectively. The exhausted test injected a no-sleep retry callback to measure native lock waits. |
+| Drain-only / event-consumer aggregate CPU | 40.31% / 64.69% of one logical processor |
+| Drain-only / event-consumer peak aggregate RSS | 316.67 / 316.69 MiB |
+| Drain-only / event-consumer Python CPU and peak RSS | 5.00% / 47.72 MiB and 8.44% / 47.78 MiB |
+
+Apply timings cover validation, the SQLite transaction and its result, including the contended attempt. CPU and RSS were measured over separate 10 s steady windows with 20 samples each, before the scripted writes. They describe fixture activity and do not isolate SQLite resource consumption. Syntax and whitespace checks covered three changed or added Python files. Production scope and credential-pattern checks passed. Cleanup found zero remaining measured trial processes and zero disposable fixture directories.
+
+| Gate | Windows feasibility verdict |
+| --- | --- |
+| EP-1 | **PASS.** Separate local, versioned SQLite schema with validated context, rule and timing provenance. |
+| EP-2 | **PASS.** One atomic confirmation and one terminal slot per event. Injected commit failure rolled both transition types back. |
+| EP-3 | **PASS.** Exact replay after reopen, concurrent delivery and delivery after a lost acknowledgment deduplicated by stable event and transition identity. |
+| EP-4 | **PASS.** Malformed evidence, immutable-field conflicts, orphan terminal writes and incompatible schemas failed explicitly. |
+| EP-5 | **PASS.** Each event carries its original run ID and monotonic evidence. Rational source timing round-trips and capture UTC stays unknown. |
+| EP-6 | **PASS.** Only explicit terminated-run recovery fills the terminal slot with interrupted metadata and preserves original evidence. Subsequent confirmation has a new ID. |
+| EP-7 | **PASS.** All three subprocess interruption boundaries and injected rollback preserved the expected logical state and SQLite integrity. |
+| EP-8 | **PASS.** Pending delivery caps at two items, each attempt sequence is bounded, and recovery batches at most 32 events. Contention exhaustion retained the original pending transitions and halted collection. |
+| EP-9 | **PASS.** Both recorders published and indexed while the separate event database was locked. Inference advanced, strict decoding passed and historical authorization remained operative. |
+| EP-10 | **PASS.** Focused, opt-in and default evidence passed after the persistence fixture correction. Skips, the first fixture failure and cleanup are recorded. |
+
+**Verdict.** Increment 2 passes Windows feasibility for local transaction-level event storage and restart recovery. The next bounded increment should test a read-only association of synthetic event evidence to indexed recordings using an independently verified timing reference. Keep unresolved events explicit when a source timing bridge is missing. Formal CLP-1 / VT-5, SYS-6 / VT-7, DET-1 / VT-3, SEC-2 / VT-8, target storage durability and Raspberry Pi behavior remain open. NET-2 retains the 5 ± 1 fps baseline, RM-7 remains PARTIAL PASS and production automatic retention deletion remains disabled.
+
+**Reproduction.** Use the existing Windows FFmpeg, FFprobe and MediaMTX binaries on PATH with the fixture's Python and psutil. Run default discovery separately with the opt-in flags unset. Logs are under `$env:TEMP/lavn-event-persistence`.
+
+```powershell
+py -u -B -m unittest discover -s tests -p test_event_persistence.py -v
+$env:LAVN_RUN_EVENT_CONFIRMATION = '1'
+$env:LAVN_RUN_EVENT_PERSISTENCE = '1'
+py -u -B -m unittest discover -s tests -p test_event_loopback.py -v -k test_persist_and_replay
+Remove-Item Env:LAVN_RUN_EVENT_PERSISTENCE
+py -u -B -m unittest discover -s tests -p test_event_loopback.py -v -k test_confirm_clear
+Remove-Item Env:LAVN_RUN_EVENT_CONFIRMATION
+py -u -B -m unittest discover -s tests -v
+```
 
 ### P3 Phase 3C Increment 1 bounded event confirmation
 
@@ -1809,10 +1889,10 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | P3 local event-transition persistence on disposable fixtures. | Store immutable confirmations and closures with idempotent ingestion and recover open events across restart. Exercise duplicate and out-of-order delivery before adding recording association or clip delivery. |
+| 1 | P3 read-only event-to-recording association feasibility on disposable fixtures. | Establish an independently verified timing reference for synthetic event evidence and indexed recordings. Exercise source gaps, reconnects and interrupted events, with unresolved associations where timing is ambiguous. |
 | 2 | Deploy on the Raspberry Pi 5 and verify physical recovery and model profiles. | Check camera profiles, ONVIF discovery, 1080p and inference capacity, and POSIX SIGTERM cleanup. Measure useful detection throughput with recording active before choosing production model settings. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 3 | Verify retention capacity and relay isolation on the target. | Measure actual bitrate, usable storage, buffered and staged growth, and write endurance. Establish operating headroom and validate least-privilege deployment. Evaluate safe POSIX deletion and power-loss recovery on disposable target storage as separate work before any production activation or formal VT-6. |
 | 4 | Revisit source timing when authorized camera and target testing are available. | Characterize sender clock and exposure-to-encoder delay with a synchronized optical reference. Use a packet audit hook or trace only if a capture-time requirement justifies it. |
 | 5 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** Verify restart-safe local persistence for the experimental event transitions using disposable fixtures. This feasibility work can proceed independently of Raspberry Pi profile measurements. Keep NanoDet as the provisional experimental selection and YOLOX-S as a reference. The future setup wizard should offer a recommended default and compatible user-selected models. Preserve the formal NET-2 baseline. Classical motion detection remains optional. Raspberry Pi inference, storage behavior and process isolation, physical-camera recovery, formal detection accuracy and security verification remain open.
+**Next milestone.** Evaluate read-only association of persistent events to recordings using a verified shared timing reference on disposable fixtures. Keep NanoDet as the provisional experimental selection and YOLOX-S as a reference. The future setup wizard should offer a recommended default and compatible user-selected models. Preserve the formal NET-2 baseline. Classical motion detection remains optional. Raspberry Pi inference, storage behavior and process isolation, physical-camera recovery, formal detection accuracy and security verification remain open.

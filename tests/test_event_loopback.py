@@ -2,16 +2,18 @@
 
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import json
 import os
 from secrets import token_urlsafe
+import sqlite3
 import subprocess
 from sys import getsizeof
 from threading import Event, Lock
 from time import monotonic, monotonic_ns, perf_counter_ns, sleep
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 import test_detector_input as detector
 import test_recording_faults as faults
@@ -20,6 +22,7 @@ from test_yolox_adapter import distribution
 from camera_config import Camera
 from experiments.detector_input import DetectorProfile, DetectorReader, InputState, LatestFrame
 from experiments.event_confirmation import ClosureReason, EventConfirmation, EventRule, SourceContext
+from experiments.event_persistence import EventDelivery, EventStore, StoreOutcome
 from experiments.model_adapter import Finding, FindingKind, HostState, ModelSpec, ResultFailure, TrustedRegistry
 import ingest_cameras as ingest
 from live_recording_index import LiveRecordingIndex
@@ -42,6 +45,14 @@ class EventLoopbackTests(unittest.TestCase):
     verify_export = detector.DetectorInputLiveTests.verify_export
 
     def test_confirm_clear_fail_and_replace_while_both_recorders_run(self):
+        self.run_confirmation_fixture(persist=False)
+
+    @unittest.skipUnless(os.environ.get("LAVN_RUN_EVENT_PERSISTENCE") == "1",
+                         "enable LAVN_RUN_EVENT_PERSISTENCE for SQLite delivery and contention")
+    def test_persist_and_replay_while_both_recorders_run(self):
+        self.run_confirmation_fixture(persist=True)
+
+    def run_confirmation_fixture(self, *, persist):
         first, second = cameras = detector.CAMERAS
         expected = {
             first: ["confirmed", "cleared", "confirmed", "source_invalidated",
@@ -97,6 +108,25 @@ class EventLoopbackTests(unittest.TestCase):
         popen = subprocess.Popen
         archive = self.root / "event-archive"
         archive.mkdir()
+        persistence_ns = deque(maxlen=128)
+        persistence_outcomes = Counter()
+        additional_exports = []
+        run_id = uuid4().hex
+        event_path = self.root / "events.sqlite3"
+
+        class TimedStore(EventStore):
+            def apply(self, run_id, transition):
+                started = perf_counter_ns()
+                outcome = super().apply(run_id, transition)
+                persistence_ns.append(perf_counter_ns() - started)
+                persistence_outcomes[outcome.value] += 1
+                return outcome
+
+        if persist:
+            event_store = TimedStore(event_path)
+            self.addCleanup(event_store.close)
+            self.assertIs(event_store.claim(run_id), StoreOutcome.APPLIED)
+            delivery = EventDelivery(event_store, run_id)
 
         def cue(camera, mode):
             with cue_lock:
@@ -120,6 +150,8 @@ class EventLoopbackTests(unittest.TestCase):
 
         def append(batch):
             self.assertLessEqual(len(batch), len(cameras))
+            if persist:
+                self.assertTrue(all(outcome is StoreOutcome.APPLIED for outcome in delivery.deliver(batch)))
             for item in batch:
                 camera = item.context.camera
                 index = len(transitions[camera])
@@ -264,6 +296,64 @@ class EventLoopbackTests(unittest.TestCase):
             self.assertEqual(transitions[first][4].event_id, transitions[first][5].event_id)
             self.assertNotEqual(transitions[first][4].event_id, transitions[first][6].event_id)
 
+        def verify_persistence():
+            replays = 0
+            for camera in cameras:
+                for opened, closed in zip(transitions[camera][::2], transitions[camera][1::2]):
+                    stored = event_store.read(opened.event_id)
+                    self.assertEqual((stored.run_id, stored.confirmation, stored.terminal), (run_id, opened, closed))
+                    self.assertEqual(stored.confirmation.context.camera, camera)
+                    self.assertEqual(delivery.deliver((opened, closed)), (StoreOutcome.ALREADY_APPLIED,) * 2)
+                    replays += 2
+
+            retry = []
+            with closing(sqlite3.connect(event_path, isolation_level=None)) as blocker:
+                blocker.execute("BEGIN IMMEDIATE")
+                lock_start = perf_counter_ns()
+                before = {camera: {item.segment_id for item in self.archived(index, camera)} for camera in cameras}
+                host_before = {camera: hosts[camera].telemetry()[0]["completed"] for camera in cameras}
+                admitted_before = {camera: slots[camera].snapshot()[3]["admitted"] for camera in cameras}
+
+                def new_exports():
+                    latest_exports = {camera: [item for item in self.archived(index, camera)
+                                               if item.segment_id not in before[camera]] for camera in cameras}
+                    return latest_exports if all(latest_exports.values()) else None
+
+                # Keep a reserved write lock on the event database through a fresh recorder publication.
+                extra = self.wait(new_exports, "both recorders publish while event database is write-locked", 40)
+                additional_exports.extend(items[0] for items in extra.values())
+                publication_wait_ms = (perf_counter_ns() - lock_start) / 1e6
+                for camera in cameras:
+                    self.assertEqual(len(recorders[camera]), 1)
+                    self.assertIsNone(recorders[camera][0].poll())
+                    self.assertGreater(slots[camera].snapshot()[3]["admitted"], admitted_before[camera])
+                    self.assertGreater(hosts[camera].telemetry()[0]["completed"], host_before[camera])
+
+                def release_on_retry(delay):
+                    retry.append(delay)
+                    blocker.rollback()
+                    sleep(delay)
+
+                contended = EventDelivery(event_store, run_id, wait=release_on_retry)
+                retry_start = perf_counter_ns()
+                self.assertEqual(contended.deliver((transitions[first][0],)), (StoreOutcome.ALREADY_APPLIED,))
+                retry_ms = (perf_counter_ns() - retry_start) / 1e6
+                self.assertEqual(len(retry), 1)
+                self.assertEqual(persistence_outcomes["busy"], 1)
+                self.assertEqual(contended.pending, ())
+
+            with closing(sqlite3.connect(event_path)) as db:
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+                counts = db.execute("SELECT count(*), count(terminal_id) FROM events").fetchone()
+            self.assertEqual(counts, (5, 5))
+            print(json.dumps({"persistence": {"confirmed": counts[0], "terminal": counts[1], "replays": replays + 1,
+                                             "apply_ms": distribution(persistence_ns), "outcomes": persistence_outcomes,
+                                             "retry_ms": retry_ms, "database_bytes": event_path.stat().st_size,
+                                             "write_locked_publication_wait_ms": publication_wait_ms,
+                                             "new_indexed_while_event_db_locked": {c: len(items) for c, items in extra.items()}}}),
+                  flush=True)
+
         store = recording.RecordingStore(recording.RecordingConfig(archive, 256_000_000, 1),
                                          faults.FFPROBE, on_publish=lambda item: indexer.notify(item))
         index = RecordingIndex(archive, camera_ids=cameras, ffprobe=faults.FFPROBE)
@@ -319,6 +409,8 @@ class EventLoopbackTests(unittest.TestCase):
                         for opened, closed in zip(transitions[camera][::2], transitions[camera][1::2]):
                             self.assertEqual(opened.event_id, closed.event_id)
                             self.assertEqual(opened.context, closed.context)
+                    if persist:
+                        verify_persistence()
                     print(json.dumps({"per_camera": {
                         camera: {"transitions": expected[camera], "counts": {k: seen[camera, k]
                                  for k in ("positive", "negative", "failure")}, "indexed": len(archived[camera]),
@@ -335,6 +427,8 @@ class EventLoopbackTests(unittest.TestCase):
             for items in archived.values():
                 for item in items[:2]:
                     self.verify_export(archive, item)
+            for item in additional_exports:
+                self.verify_export(archive, item)
         self.assertTrue(all(reader.snapshot()[0] is None for reader in readers.values()))
         self.assertTrue(all(source.process.poll() is not None and not source.thread.is_alive()
                             for source in publishers.values()))

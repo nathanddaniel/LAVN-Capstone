@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-30 — Persist event transitions and recover terminated collector runs
+
+- **Files.** Added `experiments/event_persistence.py` and `tests/test_event_persistence.py`. Extended `tests/test_event_loopback.py` and updated the development handoff. The separate SQLite v1 store uses stable transition IDs, bounded delivery, and explicit ownership and recovery by collector-run identity.
+- **Evidence.** Controlled abrupt termination before confirmation commit, after confirmation commit before acknowledgment, and before terminal commit preserved expected event state and SQLite integrity. Recovery retained committed confirmations and original event IDs with an administrative interruption record and unknown original-domain closure time.
+- **Verification.** The pre-change indexing gate passed in 4.330 s. Final persistence tests passed 10/10. Default Windows discovery passed 305/349 in 297.909 s with 44 declared skips. The first persistence loopback had a fixture readback variable error. After correction, the unchanged assertions passed in 97.091 s with five confirmations, five closures and eleven exact replays. Both cameras indexed one new recording during a 29.761 s event-store write lock. All six exports decoded strictly and historical authorization remained operative. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3c-increment-2-idempotent-event-persistence-and-restart-recovery) records the measured latency, commands and EP-1 through EP-10.
+- **Traceability and follow-up.** Increment 2 passes Windows feasibility. Test read-only synthetic event-to-recording association against an independently verified timing reference, with ambiguous cases left unresolved. Formal CLP-1 / VT-5, SYS-6 / VT-7, DET-1 / VT-3 and SEC-2 / VT-8, physical power-loss durability and Raspberry Pi verification remain open. Production capture UTC stays unknown, NET-2 stays 5 ± 1 fps, RM-7 stays PARTIAL PASS and automatic production deletion remains disabled.
+
 ### 2026-12-30 — Verify bounded event confirmation with current detector results
 
 - **Files.** Added `experiments/event_confirmation.py`, `tests/test_event_confirmation.py` and `tests/test_event_loopback.py`. Reused the common finding validator from `experiments/model_adapter.py` and updated the development handoff. One rule per camera confirms and clears on distinct observations and elapsed host-monotonic time, with a separate closure reason for missing support and lifecycle changes.
