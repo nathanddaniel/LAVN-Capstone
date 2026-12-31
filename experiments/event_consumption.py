@@ -126,6 +126,18 @@ def consume_event_span(plan, selected, access, context, consumer, *, ffprobe="ff
     The sink receives immutable evidence and owns no media handle. The caller must
     select the original span object. Passing an original gap returns that gap.
     """
+    def deliver(_opened, evidence, _checkpoint, _deadline):
+        try:
+            consumer(evidence)
+        except Exception:
+            raise _StopConsumption(ConsumptionStatus.CONSUMER_FAILED) from None
+
+    return _consume_event_span(plan, selected, access, context, deliver if callable(consumer) else None,
+                               ffprobe=ffprobe, ffmpeg=ffmpeg)
+
+
+def _consume_event_span(plan, selected, access, context, deliver, *, ffprobe, ffmpeg, before_release=None, deadline=None):
+    """Run trusted internal work with the borrowed source, then close before returning."""
     if type(plan) is not RetrievalPlan:
         return Consumption(ConsumptionStatus.INVALID)
     if plan.status is PlanStatus.AUTHORIZATION_DENIED:
@@ -136,9 +148,10 @@ def consume_event_span(plan, selected, access, context, consumer, *, ffprobe="ff
         return Consumption(ConsumptionStatus.RESOURCE_LIMIT)
     handoff = plan._handoff
     if (plan.status not in (PlanStatus.SUPPORTED, PlanStatus.PARTIAL) or handoff is None
-            or handoff.owner() is not plan or handoff.process_id != getpid() or not callable(consumer)):
+            or handoff.owner() is not plan or handoff.process_id != getpid() or not callable(deliver)):
         return Consumption(ConsumptionStatus.INVALID)
-    deadline = monotonic() + MAX_OPERATION_SECONDS
+    if deadline is None:
+        deadline = monotonic() + MAX_OPERATION_SECONDS
     budget = handoff.budget
     if not budget.lock.acquire(blocking=False):
         return Consumption(ConsumptionStatus.RESOURCE_LIMIT)
@@ -182,11 +195,16 @@ def consume_event_span(plan, selected, access, context, consumer, *, ffprobe="ff
             boundary_ns = perf_counter_ns() - started
             evidence = ConsumedEvidence(plan.window, selected, first, last, plan.gaps)
             checkpoint()
-            try:
-                consumer(evidence)
-            except Exception:
-                return Consumption(ConsumptionStatus.CONSUMER_FAILED)
+            deliver(opened, evidence, checkpoint, deadline)
             checkpoint()
+            if before_release is not None:
+                final_digest, _ = inspected_media_digest(opened, deadline=deadline, budget=budget.digest,
+                                                         checkpoint=checkpoint)
+                if final_digest != proof.media_sha256:
+                    raise media.RecordingChanged
+                checkpoint()
+                before_release()
+                checkpoint()
             opened._check_open_snapshot()
         return Consumption(ConsumptionStatus.CONSUMED, evidence, digest_ns=digest_ns, boundary_ns=boundary_ns)
     except _StopConsumption as error:

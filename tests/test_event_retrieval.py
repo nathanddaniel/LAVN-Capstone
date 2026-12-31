@@ -51,7 +51,7 @@ class RetrievalFixture:
         self.service = media.RecordingMediaAccess(self.catalog, authorize=self.authorize)
         # These cases isolate the planner from native subprocesses. The generated and loopback
         # fixtures also run the original packet resolver and decoder on managed recordings.
-        if not self._testMethodName.startswith("test_generated"):
+        if not self._testMethodName.startswith("test_generated") and not getattr(self, "use_native_boundaries", False):
             boundary = patch.object(retrieval, "_check_boundary", return_value=True)
             self.boundary = boundary.start()
             self.addCleanup(boundary.stop)

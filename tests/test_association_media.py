@@ -13,7 +13,7 @@ import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
-from time import monotonic, perf_counter_ns, sleep
+from time import monotonic, perf_counter_ns, process_time_ns, sleep, time_ns
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -35,6 +35,7 @@ from experiments.event_association import (
 from experiments.event_confirmation import ClosureReason, EventConfirmation, EventRule, SourceContext
 from experiments.event_consumption import Consumption, ConsumptionStatus, consume_event_span
 from experiments.event_persistence import EventDelivery, EventStore, StoreOutcome, read_committed_event
+from experiments.event_rendering import Rendering, RenderStatus, render_event_span
 from experiments.event_retrieval import PLAN_VALIDITY_NS, GapReason, PlanStatus, inspected_media_digest, plan_event_retrieval
 from experiments.model_adapter import Finding, FindingKind, ModelSpec, TrustedRegistry
 import ingest_cameras as ingest
@@ -463,7 +464,10 @@ class EventAssociationLoopbackTests(unittest.TestCase):
         self.assertLess(old.context.reader_generation, new.context.reader_generation)
 
         read = read_committed_event(event_path, old.event_id)
-        without = tuple(item for item in refs.detector if item != old.detector)
+        # The missing-bridge case needs an empty observation key, including any
+        # coincident observation from the other concurrently sampled camera.
+        without = tuple(item for item in refs.detector
+                        if (item.sequence, item.observed_ns) != (old.detector.sequence, old.detector.observed_ns))
         cases = (
             (replace(refs, detector=without), AssociationStatus.MISSING_BRIDGE),
             (replace(refs, detector=without + (replace(old.detector, context=new.context),)),
@@ -534,6 +538,11 @@ class EventAssociationLoopbackTests(unittest.TestCase):
         consumed_spans = 0
         managed_opens = []
         original = access.open_recording
+        rendered = []
+        render_selections = []
+        render_handles = []
+        event_grant = object()
+        process = detector.psutil.Process(os.getpid())
 
         def track(identity, context):
             opened = original(identity, context)
@@ -541,7 +550,64 @@ class EventAssociationLoopbackTests(unittest.TestCase):
             return opened
 
         consumer_access = SimpleNamespace(open_recording=track)
+
+        def track_render(identity, context):
+            handle = original(identity, context)
+            render_handles.append(handle)
+            return handle
+
+        render_access = SimpleNamespace(open_recording=track_render, _authorize_read=access._authorize_read)
         executables = {"ffprobe": faults.FFPROBE, "ffmpeg": faults.FFMPEG}
+
+        def render_one(plan, span, *, wait_until_delivery=None):
+            event_id = plan.window.event_id
+            allowed = 0
+            publication_error = None
+
+            def event_policy(context, requested, action):
+                nonlocal allowed, publication_error
+                if (context, requested, action) != (event_grant, event_id, "render_event_footage"):
+                    return AuthorizationDecision.DENY
+                allowed += 1
+                if allowed == 2 and wait_until_delivery is not None:
+                    try:
+                        wait_until_delivery(None)
+                    except AssertionError as error:
+                        publication_error = error
+                        return AuthorizationDecision.DENY
+                return AuthorizationDecision.ALLOW
+
+            rss_before = process.memory_info().rss
+            cpu_before = process_time_ns()
+            start = perf_counter_ns()
+            before = len(render_handles)
+            result = render_event_span(event_id, plan, span, render_access, grant, event_policy, event_grant,
+                                       **executables)
+            elapsed = perf_counter_ns() - start
+            cpu = process_time_ns() - cpu_before
+            if publication_error is not None:
+                raise publication_error
+            self.assertEqual(result.status, RenderStatus.RENDERED, result)
+            self.assertEqual(allowed, 2)
+            self.assertEqual(len(render_handles), before + 1)
+            with self.assertRaises(MediaHandleClosed):
+                _ = render_handles[-1].descriptor
+            artifact = result.artifact
+            self.assertEqual((artifact.width, artifact.height), (1920, 1080))
+            self.assertEqual(artifact.frame_count, span.last_sequence - span.first_sequence + 1)
+            self.assertEqual(artifact.duration_us, span.end_us - span.start_us)
+            self.assertEqual(artifact.evidence.gaps, plan.gaps)
+            first, last = artifact.evidence.first, artifact.evidence.last
+            self.assertEqual(oracle[first.source], (span.identity, first.presentation))
+            self.assertEqual(oracle[last.source], (span.identity, last.presentation))
+            measure = artifact.measurements
+            return {"camera": span.identity.camera_id, "segment": span.identity.segment_seq,
+                    "first_sequence": span.first_sequence, "last_sequence": span.last_sequence,
+                    "frames": artifact.frame_count, "duration_us": artifact.duration_us, "bytes": len(artifact.data),
+                    "total_ms": elapsed / 1_000_000, "source_ms": measure.source_verification_ns / 1_000_000,
+                    "encode_ms": measure.encoding_ns / 1_000_000, "verify_ms": measure.output_verification_ns / 1_000_000,
+                    "parent_cpu_ms": cpu / 1_000_000, "parent_rss_before": rss_before,
+                    "parent_rss_after": process.memory_info().rss}
         for event, association in rows:
             read = read_committed_event(event_path, event.event_id)
             started = perf_counter_ns()
@@ -587,6 +653,9 @@ class EventAssociationLoopbackTests(unittest.TestCase):
                 with self.assertRaises(MediaHandleClosed):
                     _ = managed_opens[-1].descriptor
                 consumed_spans += 1
+            if len(plan.spans) == 2 or not any(span.identity.camera_id == CAMERAS[1]
+                                               for _, _, span in render_selections):
+                render_selections.append((read, association, plan.spans[-1]))
         self.assertEqual(sorted(len(spans) for spans in expected_plans), [1, 1, 2])
 
         event, association = next(pair for pair in rows if pair[0].context.camera == CAMERAS[1])
@@ -628,9 +697,20 @@ class EventAssociationLoopbackTests(unittest.TestCase):
 
         # Exercise index publication during a deliberately held authorized plan handle.
         # This synchronization trial is separate from the three latency samples.
+        def approaching_rollovers():
+            now = time_ns() // 1000
+            ages = [now - max(row.file.published_utc_us for row in self.archived(index, camera)) for camera in CAMERAS]
+            # Schedule the held trial using the disposable recorders' 30 s cadence.
+            # Actual publication and indexing still have to advance during delivery.
+            return all(11_000_000 <= age <= 26_000_000 for age in ages)
+
+        self.wait(approaching_rollovers, "both disposable recorders approaching the next rollover", 38)
+        held_partial = plan_event_retrieval(read, association, shortened, access, grant, **executables)
+        self.assertEqual(held_partial.status, PlanStatus.PARTIAL)
         baseline = {camera: len(self.archived(index, camera)) for camera in CAMERAS}
         admissions = {camera: readers[camera].slot.snapshot()[3]["admitted"] for camera in CAMERAS}
         held = []
+        held_render = []
         blocked_results = []
         started = monotonic()
 
@@ -642,7 +722,8 @@ class EventAssociationLoopbackTests(unittest.TestCase):
         def hold(identity, context):
             with original(identity, context) as opened:
                 held.append(opened)
-                blocked_results.append(consume_event_span(partial, partial.spans[0], consumer_access, grant,
+                held_render.append(render_one(held_partial, held_partial.spans[0], wait_until_delivery=wait_for_publications))
+                blocked_results.append(consume_event_span(held_partial, held_partial.spans[0], consumer_access, grant,
                                                           wait_for_publications, **executables))
                 yield opened
 
@@ -656,15 +737,29 @@ class EventAssociationLoopbackTests(unittest.TestCase):
             _ = held[0].descriptor
         indexed = {camera: len(self.archived(index, camera)) - baseline[camera] for camera in CAMERAS}
         advanced = {camera: readers[camera].slot.snapshot()[3]["admitted"] - admissions[camera] for camera in CAMERAS}
+        held_seconds = round(monotonic() - started, 3)
         self.assertTrue(all(value > 0 for value in advanced.values()))
         for opened in managed_opens:
             with self.assertRaises(MediaHandleClosed):
                 _ = opened.descriptor
+        denied_render = render_event_span(read.event.confirmation.event_id, partial, partial.spans[0], render_access,
+                                          grant, lambda *_: AuthorizationDecision.DENY, event_grant, **executables)
+        self.assertEqual(denied_render, Rendering(RenderStatus.AUTHORIZATION_DENIED))
+        # Keep timed encoding work out of the rollover synchronization trial.
+        # Issue each plan again so these measurements use normal plan freshness.
+        for read, association, selected in render_selections:
+            fresh = plan_event_retrieval(read, association, refs, access, grant, **executables)
+            span = next(span for span in fresh.spans if span == selected)
+            rendered.append(render_one(fresh, span))
+        self.assertEqual(sorted((row["camera"], row["segment"]) for row in rendered),
+                         [(CAMERAS[0], 1), (CAMERAS[1], 0)])
         return {"planning_ms": distribution(latencies), "managed_opens_and_catalog_lookups": access_counts,
                 "spans": expected_plans, "missing_source_sequence": interior,
                 "partial_spans": len(partial.spans), "denied": denied.status.value,
-                "held_plan_seconds": round(monotonic() - started, 3),
+                "held_plan_seconds": held_seconds,
                 "indexed_during_held_plan": indexed, "admitted_during_held_plan": advanced,
+                "rendering": {"normal": rendered, "held": held_render, "denied": denied_render.status.value,
+                              "closed_source_handles": len(render_handles)},
                 "consumption": {"spans": consumed_spans, "latency_ms": distribution(consumption_latencies),
                                 "digest_ms": distribution(digest_latencies), "boundaries_ms": distribution(boundary_latencies),
                                 "managed_opens_and_closes": len(managed_opens), "revoked": revoked.status.value,

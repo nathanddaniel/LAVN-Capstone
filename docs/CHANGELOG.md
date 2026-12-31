@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-31 — Verify dual-authorized single-span event-footage rendering
+
+- **Files.** Added `experiments/event_rendering.py` and `tests/test_event_rendering.py`. Extended the private managed-handle operation in `experiments/event_consumption.py`, shared the native-boundary fixture in `tests/test_event_retrieval.py`, and extended the disposable integration in `tests/test_association_media.py`. Updated the development handoff. Rendering checks an event grant and existing recording permission and verifies exact output packet timing and all decoded hashes before releasing bounded, lossless FFV1 Matroska bytes.
+- **Evidence.** The final separate opt-in passed 2/2 in 117.415 s. It verified three 1080p artifacts of 81, 149 and 13 frames, including a separate cross-segment selection and a partial-plan span. Both cameras published and indexed one new segment during a 17.484 s held trial. Five recordings decoded strictly, and historical authorization returned 401 and 206. Both databases passed integrity and foreign-key checks, and managed handles and private staging closed.
+- **Verification.** The pre-change indexing gate passed in 4.452 s. Final focused rendering passed 11/11 in 12.440 s, and full Windows discovery passed 348/393 in 309.083 s with 45 declared skips. The unchanged 150 ms catalog-budget case, syntax, whitespace and read-only scope checks passed. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3c-increment-6-authorized-single-span-event-footage-rendering) records commands, rendered sizes and timing, earlier native failures and fixture corrections, and ER-1 through ER-10.
+- **Traceability and follow-up.** Increment 6 passes synthetic Windows feasibility toward CLP-1 / VT-5. Verify delivery to a disposable local player against the lossless frame and timing reference. Browser playback, production capture UTC, physical-camera timing, Raspberry Pi deployment and formal verification remain open. NET-2 stays 5 ± 1 fps, RM-7 stays PARTIAL PASS, and automatic production retention deletion remains disabled.
+
 ### 2026-12-31 — Verify authorized consumption of one event-footage span
 
 - **Files.** Added `experiments/event_consumption.py` and `tests/test_event_consumption.py`. Extended `experiments/event_retrieval.py` with original-plan and process binding, including media-version and boundary proof, plus a 30 s monotonic validity period. Reused the retrieval fixture through `tests/test_event_retrieval.py` and extended `tests/test_association_media.py`. Updated the development handoff.
