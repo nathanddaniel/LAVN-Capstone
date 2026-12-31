@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-30 — Verify bounded event confirmation with current detector results
+
+- **Files.** Added `experiments/event_confirmation.py`, `tests/test_event_confirmation.py` and `tests/test_event_loopback.py`. Reused the common finding validator from `experiments/model_adapter.py` and updated the development handoff. One rule per camera confirms and clears on distinct observations and elapsed host-monotonic time, with a separate closure reason for missing support and lifecycle changes.
+- **Evidence.** Eleven deterministic tests exercised the temporal and provenance contract, including equivalent 2, 5 and 10 fps scenarios. The 67.377 s two-camera loopback produced five confirmations and five closures in the predeclared order while both recorders stayed up. All four finalized exports indexed and passed strict decode. Authorized ranges returned 206 and unauthorized requests returned 401. Median observation evaluation was 0.030 ms and sampled shallow state peaked at 3,120 bytes across two cameras.
+- **Verification.** The pre-change index gate passed in 5.050 s. Focused checks passed with declared opt-in skips. Separate default discovery passed 295/338 in 297.373 s with 43 declared skips. Syntax, whitespace, scope and fixture cleanup checks passed. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3c-increment-1-bounded-event-confirmation) records the measured resources, commands and EC-1 through EC-10.
+- **Traceability and follow-up.** Increment 1 passes Windows feasibility. This supports future CLP-1 / VT-5 and SYS-6 / VT-7. Verify idempotent local transition persistence and restart recovery in a separate disposable-fixture increment. Formal detection, clips, notification timing, storage, authorization and target-hardware verification remain open. NET-2 remains 5 ± 1 fps, capture UTC stays unknown, RM-7 remains PARTIAL PASS and production automatic retention deletion remains disabled.
+
 ### 2026-12-30 — Negotiate experimental model selection and detector operating profiles
 
 - **Files.** Added `experiments/model_selection.py` and `tests/test_model_selection.py`. Extended the common registry and both real-model specs, and updated the live harness and runner. The trusted experimental registry defaults to NanoDet and accepts explicit NanoDet or YOLOX-S. NanoDet supports 5 and 10 fps and YOLOX-S supports 2 and 5 fps. Rate changes rederive detector deadlines and both real-model hosts enforce an independent 800 ms result limit.

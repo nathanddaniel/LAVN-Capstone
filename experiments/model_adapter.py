@@ -141,12 +141,12 @@ class Measurement:
     disposition: str
 
 
-def _findings(output, spec, image):
+def validate_findings(output, image, *, allowed):
     if type(output) is not tuple or len(output) > MAX_FINDINGS:
         raise ValueError("invalid findings collection")
     for finding in output:
         if (type(finding) is not Finding or type(finding.kind) is not FindingKind
-                or finding.kind not in spec.outputs or type(finding.label) is not str
+                or finding.kind not in allowed or type(finding.label) is not str
                 or not 0 < len(finding.label) <= MAX_LABEL_BYTES or not finding.label.isprintable()
                 or len(finding.label.encode("utf-8")) > MAX_LABEL_BYTES):
             raise ValueError("invalid finding")
@@ -420,7 +420,7 @@ class ModelHost:
         else:
             completed = monotonic_ns()
             try:
-                findings = _findings(output, self.selection.spec, frame.image)
+                findings = validate_findings(output, frame.image, allowed=self.selection.spec.outputs)
             except ValueError:
                 failure = ResultFailure.INVALID_OUTPUT
         spec = self.selection.spec

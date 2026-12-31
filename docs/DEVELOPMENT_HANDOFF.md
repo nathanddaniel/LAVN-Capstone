@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P3 Phase 3B Increment 4 passed Windows feasibility, including the strict 300-current-results-per-camera NanoDet five-fps baseline. The experimental registry recommends NanoDet and supports explicit selection of either trusted real model with model-dependent operating profiles. Increment 3 retains its PASS. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production model selection, formal verification and Raspberry Pi testing remain open.
+**Status.** P3 Phase 3C Increment 1 passed Windows feasibility for bounded event confirmation. The standalone policy verified current-result provenance, temporal confirmation and separate negative, unavailable and lifecycle closures on two disposable loopback cameras. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production model selection, formal verification and Raspberry Pi testing remain open.
 
 **Evidence.** Current behavior is based on the source and tests. The latest timing evidence uses generated media and disposable loopback archives. Earlier physical-camera, VLC, probe and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -31,6 +31,7 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 | [experiments/detector_input.py](../experiments/detector_input.py), [tests/test_detector_input.py](../tests/test_detector_input.py) | Configurable gray8 and RGB24 loopback readers, a single-frame handoff, and generated and opt-in two-camera feasibility tests. |
 | [experiments/model_adapter.py](../experiments/model_adapter.py), [tests/test_model_adapter.py](../tests/test_model_adapter.py) | Trusted adapter contracts, bounded activation and result handling, deterministic lifecycle tests, and an authorized synthetic loopback experiment. |
 | [experiments/model_selection.py](../experiments/model_selection.py), [tests/test_model_selection.py](../tests/test_model_selection.py) | Host-bound real-model registry with provisional NanoDet selection, explicit alternatives and negotiated detector profiles. |
+| [experiments/event_confirmation.py](../experiments/event_confirmation.py), [tests/test_event_loopback.py](../tests/test_event_loopback.py) | Bounded temporal event policy over current model results and a disposable two-camera live integration fixture. |
 | [experiments/yolox_adapter.py](../experiments/yolox_adapter.py), [experiments/run_yolox_trial.py](../experiments/run_yolox_trial.py) | Pinned local OpenCV Zoo YOLOX-S adapter with OpenCV DNN and explicit experimental ONNX Runtime CPU execution, plus equivalence and timed recording trials. |
 | [experiments/nanodet_adapter.py](../experiments/nanodet_adapter.py), [experiments/onnx_cpu.py](../experiments/onnx_cpu.py) | Verified FP32 NanoDet through the trusted registry, with the same CPU session settings as YOLOX-S and model-specific preprocessing and decoding. |
 | [scripts/recording_index.py](../scripts/recording_index.py) | Local SQLite catalog for both cameras, with trusted publication registration, inventory filters, timing updates, and offline and incremental reconciliation. |
@@ -67,6 +68,72 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and live and historical deployment, LAN access, production rolling retention, capture-UTC calibration, audio, inference, events, the integrated dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P3 Phase 3C Increment 1 bounded event confirmation
+
+**Experimental contract.** `experiments/event_confirmation.py` consumes current `ModelResult` objects synchronously on a caller-owned collector. It uses the common finding validator shared with the model host. The caller explicitly registers a trusted camera, model ID and version, activation ID and reader generation. Evidence never establishes or changes registration. An identical registration is idempotent. To change a rule, the trusted owner starts a new source generation or activation. The owner supplies fresh identities after invalidation, as replay watermarks belong to a registration. A reconnect or new activation resets confirmation and closes any active event under the old provenance. A delayed invalidation request for an older context leaves the current context in place.
+
+**Rule and time.** Each of at most two cameras has one exact-label rule with a supported finding kind and optional inclusive minimum confidence. The feasibility defaults require two distinct positives spanning 500 ms, two distinct successful negatives spanning one second, and an observation gap no longer than one second. Durations are positive integer nanoseconds up to 60 seconds, and minimum observation counts are bounded from two to 1,200. These values are provisional fixture policy. A confidence threshold requires a supplied score. Successful empty results and successful results with only other findings count as negatives. This logic neither tracks individual people nor estimates a distinct head count.
+
+Idle uses the next positive to start a candidate. Sufficient positive duration and count confirm one event. Further positives update the last qualifying observation and cancel pending clear evidence. Successful negatives first arm clear evidence, then close the event when both clear thresholds hold. Evidence timestamps come from the host observation clock. Sequence and observation time must advance, and completion time must be nondecreasing. A result's timestamp order must be observation ≤ inference start ≤ inference completion ≤ evaluation. Result age must be strictly below 800 ms. Malformed, duplicate, expired, foreign and failed results contribute no count, observation duration, or gap support. A well-formed current failure can advance only the replay watermark.
+
+The observation gap is inclusive. A newer successful observation beyond the gap closes any active event as `evidence_unavailable` and starts a new evidence run when applicable. Call `tick()` even when no results arrive. Silence expires at the last successful observation plus the gap plus the 800 ms result delivery budget. This allows a qualifying observation at the exact gap boundary to arrive just before its own result deadline. Successful negative closure is `cleared`. Explicit lifecycle closures use `source_invalidated` or `context_replaced`. Tick and lifecycle timing use the injected monotonic clock.
+
+**Provenance and bounds.** Frozen transition records carry a stable event ID, source context, selected rule, first and confirming evidence, decision time, latest qualifying evidence, and closure time and reason where applicable. Each retained evidence snapshot separately carries frame sequence, observation time, inference completion and optional source presentation time. Capture UTC stays unknown. Detector identities describe detector evidence. Joining them to a published segment requires a separate verified mapping. A registration owns one candidate or one active event with optional pending clear evidence. State holds only fixed snapshots and capped counters. One observation or lifecycle call returns at most one transition, and a tick returns at most two. There are no retained image bytes, result histories or delivery queues. The collector reads the host's existing result handoff independently of the recorder and inference workers.
+
+**Pre-change gate and deterministic verification.** The unchanged `py -B -m unittest discover -s tests -p test_live_recording_index.py -k test_large_archive_yields_to_live_notifications_and_uses_bounded_work -v` passed in 5.050 s before edits. It reconciled 180 rows in batches of four and registered live footage in 183.99 ms during a 150 ms held probe. The injected-clock unit tests observed confirmations at 500, 600 and 500 ms for 2, 5 and 10 fps respectively, with all three clearing at 2,000 ms after negatives started at 1,000 ms. Exact age, gap, confirmation and clear boundaries, capacity limits, context replacement, result validation and two independent cameras were exercised.
+
+**Live Windows experiment.** `tests/test_event_loopback.py` used the authorized localhost fixture with two marked synthetic 1080p20 publishers, independent 30-second recorder workers, and the asynchronous SQLite index. On Windows build 26300 and Ryzen 5 7520U, Python 3.12.2 with psutil 7.0.0, FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0, the test passed in 67.377 s. Both common hosts took actual detector frames at five fps and used a trusted scripted adapter. Both cameras admitted 50 distinct source frames during the 10 s event-consumer window. The script tested an isolated positive, later sustained positives, valid negative clearance, a real host inference exception, decoder recovery, and host activation replacement. Registration used current reader and host state. The test submitted an old-activation result after replacement and verified rejection.
+
+| Camera | Retrieved during event collection | Predeclared transition order | Indexed / strict decodes |
+| --- | --- | --- | --- |
+| A | 174 positive, 59 negative, zero failed | Confirm → clear → confirm → source invalidated → confirm → context replaced → confirm → source invalidated at teardown | 2 / 2 |
+| B | 4 positive, 224 negative, 1 failed | Confirm → evidence unavailable after host failure | 2 / 2 |
+
+Both recorder processes stayed alive with one launch each through the scripted transitions and retrieval. Camera A's decoder launched twice after a controlled interruption. Camera B's decoder launched once and continued sampling across its host failure and replacement. Historical requests returned 401 unauthenticated and 206 with the MP4 signature after sign-in for both cameras. All four exports passed strict decode and the 1080p H.264, 18–22 fps checks with unknown capture UTC. This evidence is from local fixtures.
+
+| Decision call | Samples | Minimum / median / p95 / max (ms) |
+| --- | ---: | --- |
+| Observe | 462 | 0.007 / 0.030 / 0.083 / 0.253 |
+| Tick | 2,253 | 0.002 / 0.011 / 0.021 / 0.150 |
+
+Call timings cover the engine evaluation and transition construction across the whole collector run. The separate state-size estimate peaked at 3,120 bytes of shallow per-field storage across two cameras, excluding shared rule and context records. The estimate may count aliased evidence snapshots more than once. Two 10 s windows compared draining successful negative host results with processing them. Both kept recording, indexing, and inference active. CPU is process user plus system time over the nominal window, with 100% equal to one logical processor. Working sets are peak sampled RSS and aggregate peaks use simultaneous samples.
+
+| 10 s window | Samples | Python CPU / MiB | Aggregate CPU / MiB |
+| --- | ---: | --- | --- |
+| Drain results | 20 | 12.66% / 47.88 | 63.75% / 316.71 |
+| Evaluate events | 20 | 8.91% / 47.94 | 70.00% / 317.47 |
+
+Publisher CPU rose from 40.63% to 54.69% between the two short windows. The approximate 0.06 MiB change in the shared Python working set and aggregate CPU differences do not isolate the engine's resource cost. The recorded call latency and bounded retained state are the more direct measurements.
+
+**Focused verification.** Individual `py -u -B -m unittest discover -s tests -p <pattern> -v` runs passed event confirmation 11/11 (0.004 s), common model host 10/11 (0.560 s), selection 4/4 (0.027 s), detector input 11/13 (1.266 s), recording 18/18 (3.642 s), live index 13/13 (7.036 s), and historical HTTP 14/14 (7.821 s). The focused skips were opt-ins. The included large-archive gate registered live footage in 166.80 ms during the same held probe. No existing assertions were changed.
+
+**Default verification.** Full Windows discovery passed 295/338 in 297.373 s with 38 opt-in and five platform skips. It ran separately after the opt-in trial. The large-archive gate again passed, with a 166.93 ms live registration during the 150 ms held probe. The Chromium playback and authorization checks passed. Syntax parsing covered four edited or added Python files. Whitespace, scope and credential-pattern checks passed. Cleanup found no remaining measured processes or disposable fixture directories.
+
+| Gate | Windows feasibility verdict |
+| --- | --- |
+| EC-1 | **PASS.** Validated model-independent rule, context, finding and immutable transition contracts. |
+| EC-2 | **PASS.** Confirmation requires both a distinct observation minimum and elapsed monotonic time. |
+| EC-3 | **PASS.** Sustained positives update one event. Reopening after closure produces a new ID. |
+| EC-4 | **PASS.** Brief negatives stayed pending. Valid negatives closed at the one-second boundary once the minimum count held. |
+| EC-5 | **PASS.** A failed live inference supplied no negative evidence. The active event closed as evidence unavailable after the delivery-aware timeout. |
+| EC-6 | **PASS.** Deterministic tests rejected malformed, foreign, duplicate, regressing, stale and previous-context evidence. Live decoder recovery and host replacement kept their event identities separate. |
+| EC-7 | **PASS.** The injected-clock 2, 5 and 10 fps scenarios obeyed the same temporal thresholds with small cadence differences. |
+| EC-8 | **PASS.** Two independent cameras, capped state, immutable provenance and bounded transition batches were verified. Sampled shallow state peaked at 3,120 bytes. |
+| EC-9 | **PASS.** Both recorder processes stayed up and published two indexed exports each. All four passed strict decoding. Authenticated ranges succeeded and unauthenticated requests were denied. |
+| EC-10 | **PASS.** Focused, opt-in and full default suites passed with declared skips. Syntax, whitespace, scope and cleanup checks passed. |
+
+**Verdict and traceability.** Increment 1 passes bounded Windows event-confirmation feasibility. The transitions support future CLP-1 / VT-5 clip processing and SYS-6 / VT-7 notification timing. Formal DET-1 / VT-3 accuracy, CLP-1 / VT-5, SYS-6 / VT-7, SEC-2 / VT-8, storage verification and Raspberry Pi behavior remain open. NET-2 retains the 5 ± 1 fps baseline. The next bounded increment should verify a local transition store on disposable fixtures, including idempotent delivery and open-event recovery after restart, before attempting recording association.
+
+**Reproduction.** Use the local media tools and Python listed above. Keep the opt-in run and default suite separate. Logs are under `$env:TEMP/lavn-event-confirmation` on the development host.
+
+```powershell
+py -B -m unittest discover -s tests -p test_event_confirmation.py -v
+$env:LAVN_RUN_EVENT_CONFIRMATION = '1'
+py -u -B -m unittest discover -s tests -p test_event_loopback.py -v
+Remove-Item Env:LAVN_RUN_EVENT_CONFIRMATION
+py -u -B -m unittest discover -s tests -v
+```
 
 ### P3 Phase 3B Increment 4 experimental model selection and operating profiles
 
@@ -1742,10 +1809,10 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | P3 event-processing feasibility on disposable fixtures. | Exercise one bounded event-confirmation policy over current detector results. Check input age and activation or generation changes, duplicate suppression and recording continuity before adding clip or notification delivery. |
+| 1 | P3 local event-transition persistence on disposable fixtures. | Store immutable confirmations and closures with idempotent ingestion and recover open events across restart. Exercise duplicate and out-of-order delivery before adding recording association or clip delivery. |
 | 2 | Deploy on the Raspberry Pi 5 and verify physical recovery and model profiles. | Check camera profiles, ONVIF discovery, 1080p and inference capacity, and POSIX SIGTERM cleanup. Measure useful detection throughput with recording active before choosing production model settings. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 3 | Verify retention capacity and relay isolation on the target. | Measure actual bitrate, usable storage, buffered and staged growth, and write endurance. Establish operating headroom and validate least-privilege deployment. Evaluate safe POSIX deletion and power-loss recovery on disposable target storage as separate work before any production activation or formal VT-6. |
 | 4 | Revisit source timing when authorized camera and target testing are available. | Characterize sender clock and exposure-to-encoder delay with a synchronized optical reference. Use a packet audit hook or trace only if a capture-time requirement justifies it. |
 | 5 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** Test a bounded event-confirmation policy on disposable fixtures using the current-result contract. This feasibility work can proceed independently of Raspberry Pi profile measurements. Keep NanoDet as the provisional experimental selection and YOLOX-S as a reference. The future setup wizard should offer a recommended default and compatible user-selected models. Preserve the formal NET-2 baseline. Classical motion detection remains optional. Raspberry Pi inference, storage behavior and process isolation, physical-camera recovery, formal detection accuracy and security verification remain open.
+**Next milestone.** Verify restart-safe local persistence for the experimental event transitions using disposable fixtures. This feasibility work can proceed independently of Raspberry Pi profile measurements. Keep NanoDet as the provisional experimental selection and YOLOX-S as a reference. The future setup wizard should offer a recommended default and compatible user-selected models. Preserve the formal NET-2 baseline. Classical motion detection remains optional. Raspberry Pi inference, storage behavior and process isolation, physical-camera recovery, formal detection accuracy and security verification remain open.
