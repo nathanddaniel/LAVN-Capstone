@@ -99,11 +99,13 @@ class Presentation:
     pts: int
     time_base: Fraction
     origin_pts: int | None
+    duration_pts: int | None = None
 
     def __post_init__(self):
         if (not _int(self.pts, -2**63) or type(self.time_base) is not Fraction
                 or not _int(self.time_base.numerator, 1) or not _int(self.time_base.denominator, 1)
-                or (self.origin_pts is not None and not _int(self.origin_pts, -2**63))):
+                or (self.origin_pts is not None and not _int(self.origin_pts, -2**63))
+                or (self.duration_pts is not None and not _int(self.duration_pts, 1))):
             raise ValueError("invalid presentation reference")
 
 
@@ -123,9 +125,13 @@ class RecordingReference:
     identity: SegmentId
     frames: tuple[RecordedFrame, ...]
     reference_id: str
+    media_sha256: bytes | None = None
 
     def __post_init__(self):
-        if type(self.identity) is not SegmentId or type(self.frames) is not tuple or not _token(self.reference_id, _TOKEN):
+        if (type(self.identity) is not SegmentId or type(self.frames) is not tuple
+                or not _token(self.reference_id, _TOKEN)
+                or (self.media_sha256 is not None
+                    and (type(self.media_sha256) is not bytes or len(self.media_sha256) != 32))):
             raise ValueError("invalid recording reference")
 
 

@@ -1,7 +1,7 @@
 """Bounded marked-media oracle for disposable event association experiments."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from fractions import Fraction
 import json
@@ -23,6 +23,7 @@ import test_detector_input as detector
 import test_recording_faults as faults
 import test_recording_http as historical
 from test_yolox_adapter import distribution
+from _recording_media_process import run_media_process
 from camera_config import Camera
 from experiments.detector_input import DetectorProfile, DetectorReader, InputState, LatestFrame
 from experiments.event_association import (
@@ -32,6 +33,7 @@ from experiments.event_association import (
 )
 from experiments.event_confirmation import ClosureReason, EventConfirmation, EventRule, SourceContext
 from experiments.event_persistence import EventDelivery, EventStore, StoreOutcome, read_committed_event
+from experiments.event_retrieval import GapReason, PlanStatus, inspected_media_digest, plan_event_retrieval
 from experiments.model_adapter import Finding, FindingKind, ModelSpec, TrustedRegistry
 import ingest_cameras as ingest
 from live_recording_index import LiveRecordingIndex
@@ -39,6 +41,7 @@ import recording
 from recording_catalog import PageRequest, RecordingCatalog
 from recording_http import DevelopmentGrant
 from recording_index import RecordingIndex
+from recording_media import AuthorizationDecision, MediaHandleClosed, RecordingMediaAccess
 
 
 CAMERAS = detector.CAMERAS
@@ -87,7 +90,7 @@ def write_source(pipe, profile, scope, stop, references, *, count, paced):
             pipe.write(header + stripe + tail)
 
 
-def inspect(path, *, deadline):
+def inspect(path, *, deadline, opened=None):
     """Join raw decoded markers to showinfo PTS and a complete FFprobe packet ledger."""
     def run(args, limit):
         remaining = deadline - monotonic()
@@ -96,9 +99,16 @@ def inspect(path, *, deadline):
         return subprocess.run(args, capture_output=True, check=True, timeout=min(remaining, limit))
 
     maximum = MAX_FRAMES_PER_SEGMENT + 1
-    probe = run([faults.FFPROBE, "-v", "error", "-select_streams", "v:0", "-read_intervals", f"%+#{maximum}",
-                 "-show_entries", "stream=time_base,start_pts:packet=pts,dts,duration", "-of", "json", str(path)], 12)
-    data = json.loads(probe.stdout)
+    def managed(args, limit, seconds, *, diagnostics=False):
+        with opened._borrow_media() as (stream, _):
+            return run_media_process(args, stream, min(deadline, monotonic() + seconds), limit=limit,
+                                     capture_diagnostics=diagnostics)
+
+    fd = ["-protocol_whitelist", "fd", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "-fd", "0"]
+    probe = [faults.FFPROBE, "-v", "error", "-select_streams", "v:0", "-read_intervals", f"%+#{maximum}",
+             "-show_entries", "stream=time_base,start_pts:packet=pts,dts,duration", "-of", "json"]
+    data = json.loads(run(probe + [str(path)], 12).stdout if opened is None else
+                      managed(probe + fd + ["fd:"], 256 * 1024, 12))
     stream, = data["streams"]
     time_base = Fraction(stream["time_base"])
     packets = [(int(row["pts"]), int(row["dts"]), int(row["duration"])) for row in data["packets"]]
@@ -106,14 +116,21 @@ def inspect(path, *, deadline):
         raise ValueError("missing or ambiguous packet evidence")
     by_pts = sorted(packets)
     origin = by_pts[0][0] if int(stream["start_pts"]) == by_pts[0][0] else None
-    rendered = run([faults.FFMPEG, "-nostdin", "-hide_banner", "-v", "info", "-xerror", "-copyts",
-                    "-threads", "2", "-i", str(path), "-map", "0:v:0", "-an", "-filter_threads", "1",
-                    "-vf", f"scale={WIDTH}:{HEIGHT}:flags=area,format=gray,crop={WIDTH}:{BAND * 7}:0:0,showinfo",
-                    "-fps_mode", "passthrough", "-threads", "1", "-frames:v", str(maximum),
-                    "-f", "rawvideo", "pipe:1"], 18)
-    decoded_bases = _SHOW_BASE.findall(rendered.stderr)
-    rows = _SHOW_FRAME.findall(rendered.stderr)
-    if len(decoded_bases) != 1 or len(rows) != len(packets) or len(rendered.stdout) != len(rows) * STRIPE:
+    decoder = [faults.FFMPEG, "-nostdin", "-hide_banner", "-v", "info", "-xerror", "-copyts", "-threads", "2"]
+    filters = ["-map", "0:v:0", "-an", "-filter_threads", "1", "-vf",
+               f"scale={WIDTH}:{HEIGHT}:flags=area,format=gray,crop={WIDTH}:{BAND * 7}:0:0,showinfo",
+               "-fps_mode", "passthrough", "-threads", "1", "-frames:v", str(maximum)]
+    raw = ["-f", "rawvideo", "pipe:1"]
+    if opened is None:
+        result = run(decoder + ["-i", str(path)] + filters + raw, 18)
+        stripes, diagnostics = result.stdout, result.stderr
+    else:
+        command = decoder + fd + ["-i", "fd:"] + filters
+        stripes = managed(command + raw, maximum * STRIPE, 18)
+        diagnostics = managed(command + ["-f", "null", "-"], 512 * 1024, 18, diagnostics=True)
+    decoded_bases = _SHOW_BASE.findall(diagnostics)
+    rows = _SHOW_FRAME.findall(diagnostics)
+    if len(decoded_bases) != 1 or len(rows) != len(packets) or len(stripes) != len(rows) * STRIPE:
         raise ValueError("incomplete decoded presentation evidence")
     decoded_base = Fraction(decoded_bases[0].decode())
     frames = []
@@ -123,8 +140,8 @@ def inspect(path, *, deadline):
         if (number != int(index) or int(pts) * decoded_base != position or duration <= 0
                 or (number and position <= by_pts[number - 1][0] * time_base)):
             raise ValueError("decoded frame does not pair uniquely with packet PTS")
-        frame = decode_source(rendered.stdout[number * STRIPE:(number + 1) * STRIPE])
-        frames.append(RecordedFrame(frame, Presentation(packet_pts, time_base, origin)))
+        frame = decode_source(stripes[number * STRIPE:(number + 1) * STRIPE])
+        frames.append(RecordedFrame(frame, Presentation(packet_pts, time_base, origin, duration)))
     if len({frame.source for frame in frames}) != len(frames):
         raise ValueError("duplicate decoded source markers")
     return tuple(frames)
@@ -355,17 +372,24 @@ class EventAssociationLoopbackTests(unittest.TestCase):
 
         start = monotonic()
         sample()
+        grant = object()
+        operations = []
+        def authorize(context, identity, action):
+            operations.append((identity, action))
+            return AuthorizationDecision.ALLOW if context is grant else AuthorizationDecision.DENY
+
+        access = RecordingMediaAccess(catalog, authorize=authorize)
         oracle = {}
         recordings = []
         covered = {}
         inspections_ns = []
         for identity in records:
-            path = (archive / identity.relative_path).resolve()
-            self.assertTrue(path.is_relative_to(archive.resolve()))
             started = perf_counter_ns()
-            frames = inspect(path, deadline=start + 55)
+            with access.open_recording(identity, grant) as opened:
+                frames = inspect(None, deadline=start + 55, opened=opened)
+                digest, _ = inspected_media_digest(opened, deadline=start + 55)
             inspections_ns.append(perf_counter_ns() - started)
-            recordings.append(RecordingReference(identity, frames, f"fixture-decode-{len(recordings)}"))
+            recordings.append(RecordingReference(identity, frames, f"fixture-decode-{len(recordings)}", digest))
             for frame in frames:
                 self.assertEqual(frame.source.scope.camera, identity.camera_id)
                 self.assertIn(frame.source.scope, emitted)
@@ -456,6 +480,10 @@ class EventAssociationLoopbackTests(unittest.TestCase):
             self.assertIsNone(unresolved.segment_offset_us)
         self.assertEqual(event_path.read_bytes(), event_bytes)
         self.assertEqual(snapshot(index.database_path, "recordings", "*", MAX_SEGMENTS + 1), catalog_before)
+        plan_results = self.verify_retrieval(event_path, refs, rows, oracle, access, grant, operations, index, readers)
+        self.assertEqual(event_path.read_bytes(), event_bytes)
+        current_rows = snapshot(index.database_path, "recordings", "*", 32)
+        self.assertTrue(all(row in current_rows for row in catalog_before))
         for path in (index.database_path, event_path):
             with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
                 self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
@@ -488,9 +516,93 @@ class EventAssociationLoopbackTests(unittest.TestCase):
                           "inspection_resources": inspection_resources,
                           "max_raw_inspection_bytes": (MAX_FRAMES_PER_SEGMENT + 1) * STRIPE,
                           "fresh_admissions_during_inspection": admissions_during_inspection,
+                          "retrieval": plan_results,
                           "anchors": [[item.context.camera, item.context.reader_generation, item.anchor.value,
                                        item.detector.source.scope.publisher_generation, item.detector.source.sequence,
                                        item.segment.session_id, item.segment.segment_seq, item.presentation.pts,
                                        str(item.presentation.time_base), item.presentation.origin_pts, item.segment_offset_us]
                                       for _, result in rows for item in result.anchors],
                           "historical": [401, 206]}), flush=True)
+
+    def verify_retrieval(self, event_path, refs, rows, oracle, access, grant, operations, index, readers):
+        operations.clear()
+        latencies, expected_plans = [], []
+        access_counts = []
+        for event, association in rows:
+            read = read_committed_event(event_path, event.event_id)
+            started = perf_counter_ns()
+            before = len(operations)
+            plan = plan_event_retrieval(read, association, refs, access, grant,
+                                        ffprobe=faults.FFPROBE, ffmpeg=faults.FFMPEG)
+            latencies.append(perf_counter_ns() - started)
+            access_counts.append(len(operations) - before)
+            first, last = (anchor.detector.source for anchor in (association.anchors[0], association.anchors[-1]))
+            independently_grouped = {}
+            for sequence in range(first.sequence, last.sequence + 1):
+                identity, stamp = oracle[SourceFrame(first.scope, sequence)]
+                independently_grouped.setdefault(identity, []).append((sequence, stamp))
+            expected = []
+            for identity, seen in independently_grouped.items():
+                left, start = seen[0]
+                right, end = seen[-1]
+                self.assertEqual(sum(stamp.duration_pts for _, stamp in seen), end.pts + end.duration_pts - start.pts)
+                expected.append((identity, left, right, (start.pts - start.origin_pts) * start.time_base * 1_000_000,
+                                 (end.pts + end.duration_pts - end.origin_pts) * end.time_base * 1_000_000))
+            self.assertEqual(plan.status, PlanStatus.SUPPORTED, plan)
+            self.assertEqual([(span.identity, span.first_sequence, span.last_sequence, span.start_us, span.end_us)
+                              for span in plan.spans], expected)
+            self.assertEqual(access_counts[-1], len(expected))
+            expected_plans.append([[identity.camera_id, identity.segment_seq, left, right, int(start), int(end)]
+                                   for identity, left, right, start, end in expected])
+        self.assertEqual(sorted(len(spans) for spans in expected_plans), [1, 1, 2])
+
+        event, association = next(pair for pair in rows if pair[0].context.camera == CAMERAS[1])
+        read = read_committed_event(event_path, event.event_id)
+        interior = association.anchors[1].detector.source.sequence + 1
+        scope = association.anchors[1].detector.source.scope
+        source = SourceFrame(scope, interior)
+        shortened = replace(refs, recordings=tuple(replace(row, frames=tuple(frame for frame in row.frames
+                                                                            if frame.source != source))
+                                                      for row in refs.recordings))
+        before = len(operations)
+        partial = plan_event_retrieval(read, association, shortened, access, grant,
+                                       ffprobe=faults.FFPROBE, ffmpeg=faults.FFMPEG)
+        partial_count = len(operations) - before
+        self.assertEqual((partial.status, len(partial.spans), partial_count), (PlanStatus.PARTIAL, 2, 1))
+        self.assertEqual([(gap.reason, gap.first_sequence, gap.last_sequence) for gap in partial.gaps],
+                         [(GapReason.MISSING_SOURCE, interior, interior)])
+        denied = plan_event_retrieval(read, association, refs, access, object())
+        self.assertEqual(denied.status, PlanStatus.AUTHORIZATION_DENIED)
+        self.assertEqual((denied.window, denied.anchors, denied.spans, denied.gaps), (None, (), (), ()))
+
+        # Exercise index publication during a deliberately held authorized plan handle.
+        # This synchronization trial is separate from the three latency samples.
+        baseline = {camera: len(self.archived(index, camera)) for camera in CAMERAS}
+        admissions = {camera: readers[camera].slot.snapshot()[3]["admitted"] for camera in CAMERAS}
+        original = access.open_recording
+        held = []
+        started = monotonic()
+
+        @contextmanager
+        def hold(identity, context):
+            with original(identity, context) as opened:
+                held.append(opened)
+                self.wait(lambda: all(len(self.archived(index, camera)) > baseline[camera] for camera in CAMERAS),
+                          "both cameras publishing and indexing during a managed retrieval check", 32)
+                yield opened
+
+        with patch.object(access, "open_recording", side_effect=hold):
+            during = plan_event_retrieval(read, association, refs, access, grant,
+                                          ffprobe=faults.FFPROBE, ffmpeg=faults.FFMPEG)
+        self.assertEqual(during.status, PlanStatus.SUPPORTED, during)
+        self.assertEqual(len(held), 1)
+        with self.assertRaises(MediaHandleClosed):
+            _ = held[0].descriptor
+        indexed = {camera: len(self.archived(index, camera)) - baseline[camera] for camera in CAMERAS}
+        advanced = {camera: readers[camera].slot.snapshot()[3]["admitted"] - admissions[camera] for camera in CAMERAS}
+        self.assertTrue(all(value > 0 for value in advanced.values()))
+        return {"planning_ms": distribution(latencies), "managed_opens_and_catalog_lookups": access_counts,
+                "spans": expected_plans, "missing_source_sequence": interior,
+                "partial_spans": len(partial.spans), "denied": denied.status.value,
+                "held_plan_seconds": round(monotonic() - started, 3),
+                "indexed_during_held_plan": indexed, "admitted_during_held_plan": advanced}

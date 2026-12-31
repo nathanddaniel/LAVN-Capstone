@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-31 — Verify bounded event-footage retrieval planning
+
+- **Files.** Added `experiments/event_retrieval.py` and `tests/test_event_retrieval.py`. Extended `experiments/event_association.py` with optional native frame duration and inspected media digest evidence. Updated the marked-source fixture in `tests/test_association_media.py` and the development handoff. The experimental plan uses immutable event provenance, exact local spans, typed gaps, and bounded verification through existing managed media access.
+- **Evidence.** The separate two-camera opt-in passed 2/2 in 107.607 s, verifying four spans across three events and one deliberate interior gap. The denied result was redacted. Each camera indexed one new recording and admitted 105 detector frames during a 20.891 s plan with a deliberately held handle. All five inspected exports decoded strictly. Historical access returned 401 and authorized ranges returned 206. Both databases passed integrity and foreign-key checks.
+- **Verification.** The pre-change indexing gate passed in 6.149 s. Final focused planning passed 11/11 in 1.169 s. Final default Windows discovery passed 325/370 in 297.076 s with 45 declared skips, including the unchanged catalog coverage test's 150 ms budget. Syntax, whitespace, scope and fixture cleanup checks passed. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3c-increment-4-bounded-event-footage-retrieval-planning) records exact spans, commands, measurements and RP-1 through RP-10.
+- **Traceability and follow-up.** Increment 4 passes synthetic Windows feasibility toward CLP-1 / VT-5. Verify on-demand authorization and media-version revalidation in a disposable plan-consumption fixture. Production capture UTC remains unknown, NET-2 remains 5 ± 1 fps, RM-7 stays PARTIAL PASS and production automatic retention deletion stays disabled. Raspberry Pi deployment, physical-camera timing, and formal detection, clip, storage, notification and security verification remain open.
+
 ### 2026-12-31 — Verify read-only event-to-recording association
 
 - **Files.** Added `experiments/event_association.py`, `tests/test_event_association.py` and `tests/test_association_media.py`. Extended `experiments/event_persistence.py` with a validated read-only event query and updated the handoff. Association uses existing canonical recording identities and bounded immutable reference evidence from the synthetic detector and finalized media.
