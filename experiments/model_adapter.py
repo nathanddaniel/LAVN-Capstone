@@ -2,7 +2,7 @@
 
 from collections import Counter, deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
 import math
@@ -21,6 +21,8 @@ MAX_FINDINGS = 16
 MAX_LABEL_BYTES = 64
 MAX_MEASUREMENTS = 1024
 MODEL_KEY = re.compile(r"[a-z0-9][a-z0-9._-]{0,47}", re.ASCII)
+ARTIFACT_DIGEST = re.compile(r"[a-f0-9]{64}", re.ASCII)
+RESULT_AGE_S = 0.8
 
 
 class FindingKind(Enum):
@@ -55,6 +57,8 @@ class ModelSpec:
     outputs: frozenset[FindingKind]
     temporal_state: bool = False
     preprocessing: str = "Delivered packed pixels. No internal tensor in this fixture."
+    rate_overrides: frozenset[int] = frozenset()
+    artifact_sha256: str | None = None
 
     def __post_init__(self):
         if (not isinstance(self.identifier, str) or not MODEL_KEY.fullmatch(self.identifier)
@@ -64,7 +68,11 @@ class ModelSpec:
                 or type(self.outputs) is not frozenset or not self.outputs
                 or not self.outputs <= frozenset(FindingKind) or type(self.temporal_state) is not bool
                 or not isinstance(self.preprocessing, str) or not 0 < len(self.preprocessing) <= 256
-                or not self.preprocessing.isprintable()):
+                or not self.preprocessing.isprintable()
+                or type(self.rate_overrides) is not frozenset
+                or any(type(rate) is not int or not 1 <= rate <= 20 for rate in self.rate_overrides)
+                or (self.artifact_sha256 is not None and (type(self.artifact_sha256) is not str
+                    or not ARTIFACT_DIGEST.fullmatch(self.artifact_sha256)))):
             raise ValueError("invalid experimental model specification")
 
 
@@ -159,6 +167,13 @@ def _findings(output, spec, image):
 class SelectedModel:
     spec: ModelSpec
     config: Mapping
+    profile: DetectorProfile
+    is_default: bool
+    requested_rate: float | None
+
+    @property
+    def backend(self):
+        return self.config.get("backend")
 
 
 class TrustedRegistry:
@@ -190,21 +205,34 @@ class TrustedRegistry:
                 raise ValueError("invalid configuration field")
         return MappingProxyType(dict(config))
 
-    def select(self, identifier=None, config=None):
-        identifier = self._default if identifier is None else identifier
+    def select(self, identifier=None, config=None, *, rate=None):
+        is_default = identifier is None
+        identifier = self._default if is_default else identifier
         if type(identifier) is not str or identifier not in self._factories:
             raise ValueError("unknown trusted model")
         factory = self._factories[identifier]
         values = self._configuration({} if config is None else config)
-        return SelectedModel(factory.spec, self._configuration(factory.validate_config(values)))
+        spec = factory.spec
+        profile = spec.profile
+        if rate is not None:
+            if (type(rate) not in (int, float) or not spec.rate_overrides
+                    or rate not in spec.rate_overrides | {profile.rate}):
+                raise ValueError("sampling rate is not supported by the selected model")
+            if rate != profile.rate:
+                profile = replace(profile, rate=rate, freshness_s=None, stall_s=None)
+        return SelectedModel(spec, self._configuration(factory.validate_config(values)),
+                             profile, is_default, rate)
 
-    def host(self, slot, identifier=None, config=None, *, result_age_s=0.8):
-        selection = self.select(identifier, config)
-        if (not isinstance(slot, LatestFrame) or slot.image != selection.spec.profile.image
-                or slot.profile.rate != selection.spec.profile.rate):
-            raise ValueError("detector slot does not match requested image and rate")
+    def host(self, slot, identifier=None, config=None, *, rate=None, result_age_s=RESULT_AGE_S):
+        selection = self.select(identifier, config, rate=rate)
+        profile = selection.profile
+        if (not isinstance(slot, LatestFrame) or slot.image != profile.image or slot.profile.rate != profile.rate
+                or (selection.spec.rate_overrides and slot.profile != profile)):
+            raise ValueError("detector slot does not match negotiated profile")
         if type(result_age_s) not in (float, int) or not 0 < result_age_s <= 5:
             raise ValueError("invalid model result freshness")
+        if selection.spec.rate_overrides and result_age_s != RESULT_AGE_S:
+            raise ValueError("negotiated models require the 800 ms result limit")
         return ModelHost(self, selection, slot, result_age_s)
 
     def _reserve(self, host):

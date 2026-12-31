@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-30 — Negotiate experimental model selection and detector operating profiles
+
+- **Files.** Added `experiments/model_selection.py` and `tests/test_model_selection.py`. Extended the common registry and both real-model specs, and updated the live harness and runner. The trusted experimental registry defaults to NanoDet and accepts explicit NanoDet or YOLOX-S. NanoDet supports 5 and 10 fps and YOLOX-S supports 2 and 5 fps. Rate changes rederive detector deadlines and both real-model hosts enforce an independent 800 ms result limit.
+- **Evidence.** In 60 s marked-source windows, the two five-fps NanoDet instances yielded 300 current results each. The ten-fps pair yielded 599 each. The mixed pair yielded 596 for NanoDet at ten fps and 118 for YOLOX-S at two fps. Both original recorder processes indexed new segments after a detector-only rate change. Publication, strict historic decode, authorized ranges, unauthorized rejection, source recovery and stale-activation protection passed.
+- **Verification.** Recovered the 6.268 s pre-change index gate and four earlier passing selection tests. Focused, real-model and three serial live trials passed. The separate final default suite passed 284/326 in 313.418 s with 42 declared skips. Syntax, whitespace, scope and cleanup checks passed. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3b-increment-4-experimental-model-selection-and-operating-profiles) contains commands, profiles, resource measurements and MC-1 through MC-10.
+- **Traceability and follow-up.** Increment 4 passes Windows feasibility. The next bounded increment can test event confirmation on disposable fixtures independently of Raspberry Pi profiling. Formal NET-2 / VT-2, DET-1 / VT-3, DET-3 / VT-4, SEC-2 / VT-8, production model selection, capture UTC, and target retention and storage verification remain open. NET-2 remains 5 ± 1 fps. RM-7 retains its PARTIAL PASS and automatic production deletion remains disabled.
+
 ### 2026-12-30 — Integrate NanoDet and verify mixed real-model operation
 
 - **Files.** Added `experiments/nanodet_adapter.py`, `experiments/onnx_cpu.py` and `tests/test_nanodet_adapter.py`. Updated the YOLOX adapter, experiment runner, isolated and live benchmark fixtures, and development handoff. The separate NanoDet adapter binds the original verified OpenCV Zoo FP32 artifact at revision `5bfd47077350a726ad440dd7bd1e1e35e8ebcfb2` and shares ONNX Runtime CPU settings through the existing trusted host.

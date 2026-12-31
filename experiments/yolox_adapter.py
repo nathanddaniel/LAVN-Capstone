@@ -36,6 +36,8 @@ SPEC = ModelSpec(
     DetectorProfile(ImageFormat(640, 360, "rgb24"), rate=5),
     frozenset({FindingKind.OBJECT}),
     preprocessing="RGB FP32 NCHW 1x3x640x640, top-left letterbox with 114 padding, no normalization.",
+    rate_overrides=frozenset({2}),
+    artifact_sha256=ARTIFACT_SHA256,
 )
 
 

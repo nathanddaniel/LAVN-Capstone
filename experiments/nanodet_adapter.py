@@ -27,6 +27,8 @@ SPEC = ModelSpec(
     "nanodet", "2022nov-fp32-5bfd470", "OpenCV Zoo NanoDet FP32",
     DetectorProfile(ImageFormat(640, 360, "rgb24"), rate=5), frozenset({FindingKind.OBJECT}),
     preprocessing="BGR mean/std normalized FP32 NCHW 1x3x416x416, centered zero letterbox.",
+    rate_overrides=frozenset({10}),
+    artifact_sha256=ARTIFACT_SHA256,
 )
 
 
