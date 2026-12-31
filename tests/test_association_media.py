@@ -14,6 +14,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from time import monotonic, perf_counter_ns, sleep
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -32,8 +33,9 @@ from experiments.event_association import (
     SourceScope, associate_event,
 )
 from experiments.event_confirmation import ClosureReason, EventConfirmation, EventRule, SourceContext
+from experiments.event_consumption import Consumption, ConsumptionStatus, consume_event_span
 from experiments.event_persistence import EventDelivery, EventStore, StoreOutcome, read_committed_event
-from experiments.event_retrieval import GapReason, PlanStatus, inspected_media_digest, plan_event_retrieval
+from experiments.event_retrieval import PLAN_VALIDITY_NS, GapReason, PlanStatus, inspected_media_digest, plan_event_retrieval
 from experiments.model_adapter import Finding, FindingKind, ModelSpec, TrustedRegistry
 import ingest_cameras as ingest
 from live_recording_index import LiveRecordingIndex
@@ -528,6 +530,18 @@ class EventAssociationLoopbackTests(unittest.TestCase):
         operations.clear()
         latencies, expected_plans = [], []
         access_counts = []
+        consumption_latencies, digest_latencies, boundary_latencies = [], [], []
+        consumed_spans = 0
+        managed_opens = []
+        original = access.open_recording
+
+        def track(identity, context):
+            opened = original(identity, context)
+            managed_opens.append(opened)
+            return opened
+
+        consumer_access = SimpleNamespace(open_recording=track)
+        executables = {"ffprobe": faults.FFPROBE, "ffmpeg": faults.FFMPEG}
         for event, association in rows:
             read = read_committed_event(event_path, event.event_id)
             started = perf_counter_ns()
@@ -554,6 +568,25 @@ class EventAssociationLoopbackTests(unittest.TestCase):
             self.assertEqual(access_counts[-1], len(expected))
             expected_plans.append([[identity.camera_id, identity.segment_seq, left, right, int(start), int(end)]
                                    for identity, left, right, start, end in expected])
+            for span in plan.spans:
+                delivered = []
+                started = perf_counter_ns()
+                result = consume_event_span(plan, span, consumer_access, grant, delivered.append, **executables)
+                consumption_latencies.append(perf_counter_ns() - started)
+                self.assertEqual(result.status, ConsumptionStatus.CONSUMED, result)
+                self.assertEqual(delivered, [result.evidence])
+                self.assertIs(result.evidence.span, span)
+                for frame, sequence in ((result.evidence.first, span.first_sequence),
+                                        (result.evidence.last, span.last_sequence)):
+                    self.assertEqual(oracle[SourceFrame(first.scope, sequence)], (span.identity, frame.presentation))
+                    self.assertRegex(frame.decoded_sha256, r"^[a-f0-9]{64}$")
+                self.assertEqual(result.evidence.gaps, ())
+                digest_latencies.append(result.digest_ns)
+                boundary_latencies.append(result.boundary_ns)
+                self.assertEqual(len(managed_opens), consumed_spans + 1)
+                with self.assertRaises(MediaHandleClosed):
+                    _ = managed_opens[-1].descriptor
+                consumed_spans += 1
         self.assertEqual(sorted(len(spans) for spans in expected_plans), [1, 1, 2])
 
         event, association = next(pair for pair in rows if pair[0].context.camera == CAMERAS[1])
@@ -571,6 +604,24 @@ class EventAssociationLoopbackTests(unittest.TestCase):
         self.assertEqual((partial.status, len(partial.spans), partial_count), (PlanStatus.PARTIAL, 2, 1))
         self.assertEqual([(gap.reason, gap.first_sequence, gap.last_sequence) for gap in partial.gaps],
                          [(GapReason.MISSING_SOURCE, interior, interior)])
+        gathered = []
+        one_span = consume_event_span(partial, partial.spans[0], consumer_access, grant, gathered.append, **executables)
+        self.assertEqual(one_span.status, ConsumptionStatus.CONSUMED)
+        self.assertEqual(gathered[0].gaps, partial.gaps)
+        self.assertEqual(consume_event_span(partial, partial.gaps[0], consumer_access, grant, gathered.append),
+                         Consumption(ConsumptionStatus.GAP, gap=partial.gaps[0]))
+        self.assertEqual(len(gathered), 1)
+        before_denied = len(managed_opens)
+        with patch.object(access, "_authorize", return_value=AuthorizationDecision.DENY):
+            revoked = consume_event_span(partial, partial.spans[0], consumer_access, grant, gathered.append)
+        self.assertEqual(revoked, Consumption(ConsumptionStatus.AUTHORIZATION_DENIED))
+        self.assertEqual(len(managed_opens), before_denied)
+        ticks = [0]
+        expiring = plan_event_retrieval(read, association, refs, access, grant, clock_ns=lambda: ticks[0], **executables)
+        ticks[0] = PLAN_VALIDITY_NS
+        stale = consume_event_span(expiring, expiring.spans[0], consumer_access, grant, gathered.append)
+        self.assertEqual(stale, Consumption(ConsumptionStatus.EXPIRED))
+        self.assertEqual(len(managed_opens), before_denied)
         denied = plan_event_retrieval(read, association, refs, access, object())
         self.assertEqual(denied.status, PlanStatus.AUTHORIZATION_DENIED)
         self.assertEqual((denied.window, denied.anchors, denied.spans, denied.gaps), (None, (), (), ()))
@@ -579,30 +630,42 @@ class EventAssociationLoopbackTests(unittest.TestCase):
         # This synchronization trial is separate from the three latency samples.
         baseline = {camera: len(self.archived(index, camera)) for camera in CAMERAS}
         admissions = {camera: readers[camera].slot.snapshot()[3]["admitted"] for camera in CAMERAS}
-        original = access.open_recording
         held = []
+        blocked_results = []
         started = monotonic()
+
+        def wait_for_publications(_):
+            self.wait(lambda: all(len(self.archived(index, camera)) > baseline[camera] for camera in CAMERAS),
+                      "both cameras publishing and indexing during verified span consumption", 22)
 
         @contextmanager
         def hold(identity, context):
             with original(identity, context) as opened:
                 held.append(opened)
-                self.wait(lambda: all(len(self.archived(index, camera)) > baseline[camera] for camera in CAMERAS),
-                          "both cameras publishing and indexing during a managed retrieval check", 32)
+                blocked_results.append(consume_event_span(partial, partial.spans[0], consumer_access, grant,
+                                                          wait_for_publications, **executables))
                 yield opened
 
         with patch.object(access, "open_recording", side_effect=hold):
             during = plan_event_retrieval(read, association, refs, access, grant,
                                           ffprobe=faults.FFPROBE, ffmpeg=faults.FFMPEG)
         self.assertEqual(during.status, PlanStatus.SUPPORTED, during)
+        self.assertEqual([result.status for result in blocked_results], [ConsumptionStatus.CONSUMED], blocked_results)
         self.assertEqual(len(held), 1)
         with self.assertRaises(MediaHandleClosed):
             _ = held[0].descriptor
         indexed = {camera: len(self.archived(index, camera)) - baseline[camera] for camera in CAMERAS}
         advanced = {camera: readers[camera].slot.snapshot()[3]["admitted"] - admissions[camera] for camera in CAMERAS}
         self.assertTrue(all(value > 0 for value in advanced.values()))
+        for opened in managed_opens:
+            with self.assertRaises(MediaHandleClosed):
+                _ = opened.descriptor
         return {"planning_ms": distribution(latencies), "managed_opens_and_catalog_lookups": access_counts,
                 "spans": expected_plans, "missing_source_sequence": interior,
                 "partial_spans": len(partial.spans), "denied": denied.status.value,
                 "held_plan_seconds": round(monotonic() - started, 3),
-                "indexed_during_held_plan": indexed, "admitted_during_held_plan": advanced}
+                "indexed_during_held_plan": indexed, "admitted_during_held_plan": advanced,
+                "consumption": {"spans": consumed_spans, "latency_ms": distribution(consumption_latencies),
+                                "digest_ms": distribution(digest_latencies), "boundaries_ms": distribution(boundary_latencies),
+                                "managed_opens_and_closes": len(managed_opens), "revoked": revoked.status.value,
+                                "stale": stale.status.value, "gap": partial.gaps[0].reason.value}}

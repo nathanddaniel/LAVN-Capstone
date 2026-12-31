@@ -31,7 +31,7 @@ SESSION = "20261230T120000000000Z-" + "a" * 32
 RECONNECT = "20261230T120100000000Z-" + "b" * 32
 
 
-class RetrievalTests(unittest.TestCase):
+class RetrievalFixture:
     def setUp(self):
         root = TemporaryDirectory(prefix="lavn-event-retrieval-test-")
         self.addCleanup(root.cleanup)
@@ -100,6 +100,8 @@ class RetrievalTests(unittest.TestCase):
                                               self.grant if context is None else context,
                                               ffprobe=marked.faults.FFPROBE, ffmpeg=marked.faults.FFMPEG)
 
+
+class RetrievalTests(RetrievalFixture, unittest.TestCase):
     def test_same_segment_exact_window_and_half_open_final_endpoint(self):
         refs = self.build(((self.primary, 0, 5),))
         plan = self.plan(refs)

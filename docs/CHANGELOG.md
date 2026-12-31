@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-31 — Verify authorized consumption of one event-footage span
+
+- **Files.** Added `experiments/event_consumption.py` and `tests/test_event_consumption.py`. Extended `experiments/event_retrieval.py` with original-plan and process binding, including media-version and boundary proof, plus a 30 s monotonic validity period. Reused the retrieval fixture through `tests/test_event_retrieval.py` and extended `tests/test_association_media.py`. Updated the development handoff.
+- **Evidence.** The separate two-camera opt-in passed 2/2 in 107.378 s. It consumed four timed spans, preserved an explicit gap, and rejected revoked and expired requests. Six authorized consumption handles opened and closed. Both cameras indexed a new recording and admitted 93 detector frames during the held trial. Five exports decoded strictly, and historical access returned 401 and 206 as expected. A generated-media test rejected a valid replacement after it was indexed under the original segment identity.
+- **Verification.** Pre-change indexing passed in 5.635 s, final focused consumption passed 12/12 in 1.427 s, and full Windows discovery passed 337/382 in 301.168 s with 45 declared skips. The existing 150 ms catalog test, database integrity, syntax, whitespace, read-only scope and fixture cleanup checks passed. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3c-increment-5-authorized-retrieval-plan-consumption) records commands, latency measurements and PC-1 through PC-10.
+- **Traceability and follow-up.** Increment 5 passes synthetic Windows feasibility for an internal boundary-evidence handoff toward CLP-1 / VT-5. Prototype disposable single-span rendering with an explicit event-level grant and presentation-boundary checks. Production capture UTC remains unknown, NET-2 remains 5 ± 1 fps, RM-7 stays PARTIAL PASS and production automatic retention deletion stays disabled. Physical-camera timing, Raspberry Pi deployment and formal detection, clip, storage, notification and security verification remain open.
+
 ### 2026-12-31 — Verify bounded event-footage retrieval planning
 
 - **Files.** Added `experiments/event_retrieval.py` and `tests/test_event_retrieval.py`. Extended `experiments/event_association.py` with optional native frame duration and inspected media digest evidence. Updated the marked-source fixture in `tests/test_association_media.py` and the development handoff. The experimental plan uses immutable event provenance, exact local spans, typed gaps, and bounded verification through existing managed media access.

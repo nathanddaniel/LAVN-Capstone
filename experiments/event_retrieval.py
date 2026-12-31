@@ -1,17 +1,23 @@
 """Read-only footage planning for independently inspected synthetic recordings."""
 
+from __future__ import annotations
+
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from hashlib import sha256
-from time import monotonic
+from os import getpid
+from threading import Lock
+from time import monotonic, monotonic_ns
+from typing import Callable
+from weakref import ReferenceType, ref
 
 import recording_media as media
 from recording_decoder import DecoderResourceLimit, DecoderTimeout, DecoderVerificationError, verify_decoded_target
 from recording_index import SegmentId
 from recording_packet_seek import PacketInspectionLimit, PacketInspectionTimeout, resolve_packet_seek
 
-from .event_association import Anchor, AnchorAssociation, Association, AssociationStatus, References, SourceScope
+from .event_association import Anchor, AnchorAssociation, Association, AssociationStatus, RecordedFrame, References, SourceScope
 from .event_confirmation import Evidence, SourceContext
 from .event_persistence import EventRead, EventReadStatus
 
@@ -23,6 +29,8 @@ MAX_GAPS = 32
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_DIGEST_BYTES = 64 * 1024 * 1024
 MAX_PLANNING_SECONDS = 45
+PLAN_VALIDITY_NS = 30_000_000_000
+MAX_CONSUMPTION_ATTEMPTS = 2 * MAX_SPANS
 # Existing packet and decoder interfaces each allow a five-second child operation.
 BOUNDARY_SECONDS = 10
 
@@ -101,6 +109,7 @@ class RetrievalPlan:
     anchors: tuple[AnchorLocation, ...] = ()
     spans: tuple[RecordingSpan, ...] = ()
     gaps: tuple[Gap, ...] = ()
+    _handoff: _PlanHandoff | None = field(default=None, init=False, repr=False, compare=False)
 
 
 class _WorkLimit(Exception):
@@ -112,7 +121,43 @@ class _DigestBudget:
     remaining: int
 
 
-def inspected_media_digest(opened, *, deadline, budget=None):
+@dataclass(frozen=True)
+class _SpanProof:
+    span: RecordingSpan
+    original: RecordingSpan
+    media_sha256: bytes
+    first: RecordedFrame
+    last: RecordedFrame
+
+
+@dataclass
+class _ConsumptionBudget:
+    last_clock_ns: int
+    attempts: int = 0
+    lock: Lock = field(default_factory=Lock)
+    digest: _DigestBudget = field(default_factory=lambda: _DigestBudget(MAX_DIGEST_BYTES))
+
+
+@dataclass(frozen=True)
+class _PlanHandoff:
+    owner: ReferenceType[RetrievalPlan]
+    process_id: int
+    completed_ns: int
+    expires_ns: int
+    clock_ns: Callable[[], int]
+    proofs: tuple[_SpanProof, ...]
+    budget: _ConsumptionBudget
+
+
+def _read_clock(clock_ns):
+    try:
+        now = clock_ns()
+    except Exception:
+        return None
+    return now if type(now) is int and 0 <= now <= 2**63 - 1 else None
+
+
+def inspected_media_digest(opened, *, deadline, budget=None, checkpoint=None):
     """Hash one bounded managed version, restoring the cursor and checking its snapshot."""
     with opened._borrow_media() as (stream, size):
         if size > MAX_FILE_BYTES or (budget is not None and size > budget.remaining):
@@ -125,6 +170,8 @@ def inspected_media_digest(opened, *, deadline, budget=None):
         while remaining:
             if monotonic() >= deadline:
                 raise _WorkLimit
+            if checkpoint is not None:
+                checkpoint()
             chunk = stream.read(min(128 * 1024, remaining))
             if not chunk:
                 raise media.RecordingChanged
@@ -243,13 +290,21 @@ def _draft(matches, problems):
 def _check_boundary(opened, frame, offset, deadline, ffprobe, ffmpeg):
     if monotonic() + BOUNDARY_SECONDS >= deadline:
         raise _WorkLimit
+    return _decode_boundary(opened, frame, offset, ffprobe, ffmpeg) is not None
+
+
+def _decode_boundary(opened, frame, offset, ffprobe, ffmpeg, *, checkpoint=None):
     plan = media.plan_seek(opened.descriptor, media.SeekRequest(media.SeekDomain.SEGMENT_RELATIVE, offset))
+    if checkpoint is not None:
+        checkpoint()
     packet = resolve_packet_seek(opened, plan, ffprobe=ffprobe)
     stamp = frame.presentation
     if (packet.target_pts, packet.origin_pts, packet.time_base) != (stamp.pts, stamp.origin_pts, stamp.time_base):
-        return False
+        return None
+    if checkpoint is not None:
+        checkpoint()
     decoded = verify_decoded_target(opened, packet, ffmpeg=ffmpeg)
-    return decoded.actual_target_pts == stamp.pts
+    return decoded if decoded.actual_target_pts == stamp.pts else None
 
 
 def _location(anchor, matches, recording, extent):
@@ -293,7 +348,8 @@ def _gaps(problems):
     return gaps
 
 
-def plan_event_retrieval(event_read, association, references, access, context, *, ffprobe="ffprobe", ffmpeg="ffmpeg"):
+def plan_event_retrieval(event_read, association, references, access, context, *, ffprobe="ffprobe", ffmpeg="ffmpeg",
+                         clock_ns=monotonic_ns):
     """Plan one evidence window. Only the trusted caller receives the result."""
     if type(event_read) is not EventRead or type(association) is not Association or type(references) is not References:
         raise ValueError("validated event, association and reference evidence required")
@@ -317,7 +373,7 @@ def plan_event_retrieval(event_read, association, references, access, context, *
     sequences = defaultdict(list)
     for seq, (recording, _) in matches.items():
         sequences[recording.identity].append(seq)
-    verified, locations, bounds = [], [], {}
+    verified, locations, bounds, proofs = [], [], {}, []
     budget = _DigestBudget(MAX_DIGEST_BYTES)
     for identity, numbers in sequences.items():
         recording = matches[numbers[0]][0]
@@ -358,12 +414,13 @@ def plan_event_retrieval(event_read, association, references, access, context, *
                         reason = _media_failure(error, True)
                         valid = False
                     if valid:
-                        checked_spans.append(span)
+                        checked_spans.append(_SpanProof(span, replace(span), digest, first, last))
                     else:
                         for seq in range(span.first_sequence, span.last_sequence + 1):
                             problems[seq] = reason
             bounds[identity] = duration
-            verified.extend(checked_spans)
+            proofs.extend(checked_spans)
+            verified.extend(proof.span for proof in checked_spans)
             locations.extend(checked_anchors)
         except (media.MediaAuthorizationDenied, media.MediaAuthorizationUnavailable):
             return RetrievalPlan(PlanStatus.AUTHORIZATION_DENIED)
@@ -396,4 +453,11 @@ def plan_event_retrieval(event_read, association, references, access, context, *
     status = PlanStatus.SUPPORTED if verified and not gaps else PlanStatus.PARTIAL if verified else PlanStatus.UNRESOLVED
     if not verified and any(gap.reason is GapReason.RESOURCE_LIMIT for gap in gaps):
         status = PlanStatus.RESOURCE_LIMIT
-    return RetrievalPlan(status, window, tuple(locations), tuple(verified), tuple(gaps))
+    plan = RetrievalPlan(status, window, tuple(locations), tuple(verified), tuple(gaps))
+    if verified:
+        completed = _read_clock(clock_ns)
+        if completed is not None and completed <= 2**63 - 1 - PLAN_VALIDITY_NS:
+            handoff = _PlanHandoff(ref(plan), getpid(), completed, completed + PLAN_VALIDITY_NS, clock_ns,
+                                   tuple(proofs), _ConsumptionBudget(completed))
+            object.__setattr__(plan, "_handoff", handoff)
+    return plan
