@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P3 Phase 3C Increment 8 passed synthetic Windows feasibility for bounded logical multi-segment clips and authorized on-demand unit retrieval. Increment 7 retains its PASS for single-span Chromium playback, Increment 6 for source-bound rendering, Increment 5 for authorized consumption, Increment 4 for bounded retrieval planning with explicit gaps, and Increment 3 for discrete read-only association. Increments 1 and 2 retain their PASS for bounded event confirmation, idempotent event persistence and explicit restart recovery. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production model selection, formal verification and Raspberry Pi testing remain open.
+**Status.** P3 Phase 3C Increment 9 passed synthetic Windows feasibility for authorized sequential Chromium playback across one verified recording cut. Increment 8 retains its PASS for bounded logical clips and authorized unit retrieval. Increment 7 retains its PASS for single-span Chromium playback, Increment 6 for source-bound rendering, Increment 5 for authorized consumption, Increment 4 for bounded retrieval planning with explicit gaps, and Increment 3 for discrete read-only association. Increments 1 and 2 retain their PASS for bounded event confirmation, idempotent event persistence and explicit restart recovery. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production event delivery and model selection, formal verification and Raspberry Pi testing remain open.
 
 **Evidence.** Current behavior is based on the source and tests. The latest timing evidence uses generated media and disposable loopback archives. Earlier physical-camera, VLC, probe and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -74,6 +74,83 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and live and historical deployment, LAN access, production rolling retention, capture-UTC calibration, audio, inference, events, the integrated dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P3 Phase 3C Increment 9 authorized sequential event browser playback
+
+The Increment 9 experiment uses a sealed Increment 8 logical clip and selects two original adjacent units. `render_clip_unit` requires the issued resolution and its original access service, recording context, event policy and event context. A fresh managed open and media digest bind each resolution to the inspected recording. The byte-producing renderer still requires its separate event action, recording authorization, exact source boundaries and unexpired plan. Conversion verifies the H.264 MP4 against lossless source evidence using native packet timing and independently decoded run, camera, generation and source ordinals. The second unit earns its own resolution after the first unit ends.
+
+The test-only loopback adapter serves one verified derivative at a time under the existing local session, event and recording grants. Each unit gets a separate opaque delivery key. A stale key cannot address another unit. The browser checks its current video and request generation before applying asynchronous results, and holds each unit paused until Chromium presents the verified local origin. Current grant loss, policy errors and expiry clear protected state. Authorization failure responses expose no protected media length or metadata. Already received client bytes are outside the server's control.
+
+Missing source evidence and unverified session seams stop automatic playback. The status preserves the requested and independently verified durations, and the gap retains its original clip-relative position and reason. Physical elapsed time across the gap remains unknown. Unit-local Chromium `mediaTime` starts at zero for both derivatives. The player adds the verified logical unit start to obtain clip-relative positions and measures wall-clock interruption on a common browser clock.
+
+The supported experiment retains the 30 s retrieval lease, 15 s artifact maximum within the original lease, one managed source handle and one active artifact. Each native render still permits up to 180 frames, 12 s of span time, 24 MiB of lossless output and 7 s per native subprocess. The derivative uses the existing 8 MiB output cap and 12 s conversion and verification deadline. Unit digest work remains bounded by the existing 64 MiB consumption limit. The loopback adapter serializes preparation and byte delivery, applies the existing 20 s request deadline and starts no speculative work.
+
+**Early runs and corrections.** The first focused run successfully played both generated derivatives and both gap stops. Its reindexed-replacement case failed because the fixture tried to register a new file snapshot over a conflicting index entry. The test now explicitly simulates reindexing in its disposable database. Two 1080p trials that shared a publisher window with the older held-handle trial played the sequence but failed the recorder checks after source exhaustion. The sequence now has a separate opt-in trial. The first standalone 1080p run reported callback marker 561 instead of the expected first marker 560. The paused-origin stage was added before playback, with the same boundary assertions and limits.
+
+**Generated media.** Native packet and marker verification counted all 60 frames in A and 180 in B, for 240 distinct frames in 12 s. A contains ordinals 540–599 at clip positions `[27.000, 30.000)` s. B contains 600–779 at `[30.000, 39.000)` s. Chromium presented marker 599 at clip position 29.950 s and local media position 2.950 s, followed by marker 600 at clip position 30.000 s and local position 0.000 s. The 16.891 s focused paused-origin rerun observed 60 and 180 callbacks with distinct markers. The wall-clock interruption was 1,332.3 ms. Earlier runs observed 59 and 180 markers.
+
+| Stage or resource | Generated A | Generated B |
+| --- | ---: | ---: |
+| Fresh unit resolution | 308.4 ms | 206.8 ms |
+| Lossless rendering | 572.3 ms | 612.0 ms |
+| H.264 conversion plus independent derivative verification | 64.5 + 364.5 ms | 69.1 + 389.3 ms |
+| First presented frame after requesting the unit | 1,524.2 ms | 1,300.9 ms |
+| First presented frame after assigning media | 203.9 ms | 14.8 ms |
+| Verified MP4 size | 15,335 bytes | 43,029 bytes |
+
+Generated clip planning took 32.3 ms. Four managed source opens closed, with a maximum of one open at a time. Chromium process sampling at the revocation point reported 11 processes and 675,500,032 aggregate resident bytes. The value is a point sample and includes shared memory counted in multiple processes.
+
+In the positive-width gap the missing source ordinal was 600, the logical gap was `[30.000, 30.050)` s and 40.450 s of 120 s remained verified. At the session seam the gap was at 30.000 s with zero logical width and 40.500 s remained verified. The browser cleared the video and issued no second resolution in either case. Both gaps retain unknown physical elapsed time.
+
+**Two-camera trial.** The separate 1080p20 opt-in passed in 108.592 s. The logical clip requested 120 s and verified 45.900 s with two catalog lookups in 31.4 ms. The adjacent experiment selected ordinals 560–619 at `[13.000, 16.000)` s and 620–699 at `[16.000, 20.000)` s. The independent verifier checked 60 and 80 frames. Chromium callbacks observed 58 and 80 distinct frames, including marker 619 at clip 15.950 s, local 2.950 s, and marker 620 at clip 16.000 s, local 0.000 s. The measured browser interruption was 5,445.6 ms. Both recorders kept their PIDs and each camera finalized and indexed one new recording during the trial. Detector admissions and completed inferences advanced by 103 on camera 1 and 104 on camera 2. Authorized historical ranges returned 206 while unauthenticated requests returned 401. The fixture strictly decoded the five archived exports and verified both SQLite databases, stable event database bytes and all previous index rows.
+
+| Stage or resource | 1080p A | 1080p B |
+| --- | ---: | ---: |
+| Fresh unit resolution | 610.9 ms | 552.8 ms |
+| Lossless rendering | 4,596.7 ms | 3,410.3 ms |
+| H.264 conversion plus independent derivative verification | 285.1 + 849.6 ms | 353.7 + 1,007.5 ms |
+| First presented frame after requesting the unit | 6,688.1 ms | 5,377.3 ms |
+| First presented frame after assigning media | 320.4 ms | 43.6 ms |
+| Verified MP4 size | 53,503 bytes | 70,844 bytes |
+
+Independent archive inspection checked 2,575 frames in 7.937 s. Six managed opens closed, including two historical range opens, with a maximum of one at a time in the fixture. At 50 ms sampling intervals the Python fixture reached 59,961,344 resident bytes, newly observed FFmpeg and FFprobe processes reached 130,875,392 resident bytes, and at most one such process was seen at a time. Sampling observed 41 new native PIDs and none remained after delivery. The Chromium process-tree point sample was 15 processes and 963,235,840 aggregate resident bytes. These process measurements apply to the tested Windows fixture. The browser callback counts show presentation observations at the sampled boundaries and during playback. Native verification separately proves every included frame's identity and timing.
+
+**Windows verification.** The development machine used Windows build 26300, AMD Ryzen 5 7520U, Python 3.12.2, FFmpeg/FFprobe 9.1, MediaMTX 1.23.0, Chromium 159.0.8154.113 and Node 24.22.0. The pre-change indexing gate passed in 5.034 s and the clip, retrieval, consumption, rendering and single-artifact browser suites passed before editing. Focused regression counts were 15/15 clip, 11/11 retrieval, 12/12 consumption, 11/11 rendering, 7/7 single-artifact browser, 13/13 media queries and 14/14 historical HTTP. The first default launch was interrupted after discovering MediaMTX was missing from its PATH. The isolated profile and synthetic database fixture from that run were removed. The final default run with all local dependencies passed 377 of 423 tests in 399.630 s with 46 declared skips for opt-in or platform-specific cases. It exercised all seven sequence tests, the generated cut again at 1,482.1 ms, the unchanged 150 ms catalog query budget and the existing large archive indexing gate. The unrun platform cases, including missing symlink privilege and POSIX handle cases, are **NOT VERIFIED** here.
+
+The cooperative catalog query interrupted in 156.0 ms with its 150 ms budget and unchanged test assertions. The earlier combined legacy clip and single-artifact browser opt-in timed out waiting for cross-boundary and recovered-session recordings in the interrupted execution. The same command passed unchanged after resumption in 136.986 s, including strict decode, the logical clip trial, actual browser pause, seek, resume and revocation, and authorized historical ranges. The resumed focused sequence suite passed 7/7 in 76.194 s. Its generated cut again presented both boundary markers, observed 239 of 240 independently verified frames and measured a 1,582.1 ms interruption. The final cleanup check found no matching disposable profiles or media fixtures, test Chromium or Node instances, relay or FFmpeg/FFprobe processes.
+
+| Criterion | Evidence |
+| --- | --- |
+| SQ-1 | **PASS.** Each original logical unit earns a separate issued resolution bound to the original authorization contexts. Copied, foreign and substituted selections and resolutions with a different context fail closed. |
+| SQ-2 | **PASS.** Independent packet and decoded marker checks verified all 240 generated frames and all 140 selected 1080p frames with their media-version digests, exact timing and scope. |
+| SQ-3 | **PASS.** Actual Chromium pixels identified generated cut markers 599 and 600 and the 1080p cut markers 619 and 620. |
+| SQ-4 | **PASS.** The generated cut presented at clip positions 29.950 and 30.000 s while local media times were 2.950 and 0.000 s. The 1080p cut presented at 15.950 and 16.000 s with the same local times. |
+| SQ-5 | **PASS.** Both the 50 ms logical hole and zero-width session seam stopped playback without preparing the next unit or inferring physical elapsed time. |
+| SQ-6 | **PASS.** Managed media and fresh digests guarded each resolution. Tests exercised plan and artifact expiry, session invalidation, media deletion, reindexed replacement, grant revocation and authorization exceptions. |
+| SQ-7 | **PASS.** Stale byte ranges, delayed callbacks and delayed responses could not replace or recover protected state. Revocation, conversion failure, verification mismatch, timeout, byte cap and delivery contention returned no protected media or metadata. |
+| SQ-8 | **PASS.** Existing frame, byte, deadline and lease bounds were preserved. The tests measured transition delay and verified serial managed handles, artifact cleanup and subprocess exit. |
+| SQ-9 | **PASS.** Both 1080p recorders indexed a new recording and both model hosts completed new inferences during the sequence. Strict decoding and the historical 401 and 206 responses also passed. |
+| SQ-10 | **PASS.** The final Windows discovery, focused suites and two live opt-ins passed. Both SQLite databases passed integrity and foreign-key checks, and the read-only fixture, syntax, whitespace, scope and cleanup checks passed. |
+
+**Reproduction.** Put FFmpeg, FFprobe, MediaMTX and Node on PATH and set `LAVN_TEST_BROWSER` to the local Chromium executable. Run the live experiments separately from default discovery. Execution logs are in the local temporary `lavn-event-sequence` directory.
+
+```powershell
+py -B -m unittest discover -s tests -p test_live_recording_index.py -k test_large_archive_yields_to_live_notifications_and_uses_bounded_work -v
+py -u -B -m unittest discover -s tests -p test_event_sequence.py -v
+py -u -B -m unittest discover -s tests -v
+$env:LAVN_RUN_EVENT_ASSOCIATION = '1'
+$env:LAVN_RUN_EVENT_SEQUENCE = '1'
+py -u -B -m unittest discover -s tests -p test_association_media.py -k authorized_sequence -v
+Remove-Item Env:LAVN_RUN_EVENT_SEQUENCE
+$env:LAVN_RUN_EVENT_CLIP = '1'
+$env:LAVN_RUN_EVENT_BROWSER = '1'
+py -u -B -m unittest discover -s tests -p test_association_media.py -k scoped_events -v
+Remove-Item Env:LAVN_RUN_EVENT_ASSOCIATION, Env:LAVN_RUN_EVENT_CLIP, Env:LAVN_RUN_EVENT_BROWSER
+```
+
+**Files.** `experiments/event_clips.py` adds the trusted unit render handoff. `tests/event_browser_fixture.py` shares preparation and Chromium observation. `tests/test_event_clips.py` shares the marked recording oracle. `tests/test_association_media.py` exposes the separate 1080p sequence opt-in. `tests/event_sequence_fixture.py`, `tests/event_sequence_player.js`, `tests/event_sequence_browser.mjs` and `tests/test_event_sequence.py` implement and verify the disposable sequence.
+
+**Overall verdict.** PASS for bounded synthetic Windows feasibility. The measured interruptions and callback omissions limit conclusions about presentation quality and target-hardware suitability. Production capture UTC remains unknown, NET-2 stays at 5 ± 1 fps, RM-7 stays PARTIAL PASS and production automatic retention deletion stays disabled. Production delivery architecture, Raspberry Pi deployment, physical-camera timing and formal CLP-1 / VT-5 verification remain open. The smallest next increment is to repeat this bounded two-unit trial on the Raspberry Pi while recording and indexing two synthetic streams, and measure the same frame, latency, CPU and memory evidence before choosing a delivery architecture.
 
 ### P3 Phase 3C Increment 8 bounded logical event clips and on-demand units
 

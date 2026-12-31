@@ -18,7 +18,9 @@ import recording_media as media
 from .event_association import Anchor, Association, AssociationStatus, References, SourceFrame
 from .event_consumption import Consumption, ConsumptionStatus, _StopConsumption, _consume_event_span
 from .event_persistence import EventRead
-from .event_rendering import MAX_RENDER_FRAMES, MAX_SOURCE_SECONDS, MAX_SPAN_SECONDS
+from .event_rendering import (
+    MAX_RENDER_FRAMES, MAX_SOURCE_SECONDS, MAX_SPAN_SECONDS, Rendering, RenderStatus, render_event_span,
+)
 from .event_retrieval import (
     MAX_DIGEST_BYTES, MAX_GAPS, MAX_PLANNING_SECONDS, MAX_WINDOW_FRAMES, EvidenceWindow, Gap, GapReason,
     PlanStatus, RecordingSpan, RetrievalPlan, _DigestBudget, _SpanProof, _WorkLimit, _check_boundary, _draft,
@@ -436,3 +438,38 @@ def consume_clip_unit(event_id, resolved, access, recording_context, authorize_e
     if result.status is ConsumptionStatus.AUTHORIZATION_DENIED:
         resolved._revoked.set()
     return result
+
+
+def render_clip_unit(event_id, resolved, access, recording_context, authorize_event, event_context, *,
+                     ffprobe="ffprobe", ffmpeg="ffmpeg"):
+    """Render only the original resolved unit under its original, still-valid grants."""
+    denied = Rendering(RenderStatus.AUTHORIZATION_DENIED)
+    if type(resolved) is not UnitResolution or resolved._owner is None or resolved._owner() is not resolved:
+        return Rendering(RenderStatus.INVALID) if _allowed(authorize_event, event_context, event_id) else denied
+    supplied = access, recording_context, authorize_event, event_context
+    if not all(a is b for a, b in zip(resolved._binding, supplied, strict=True)):
+        return denied
+    plan = resolved._plan
+    if plan.window.event_id != event_id or resolved._revoked.is_set():
+        return denied
+    span = plan.spans[0]
+
+    def require_access(context, identity, action):
+        if resolved._revoked.is_set():
+            return media.AuthorizationDecision.DENY
+        try:
+            _require_clip_access(identity, authorize_event, context, access, recording_context, (span.identity,))
+            if authorize_event(context, identity, action) is media.AuthorizationDecision.ALLOW:
+                return media.AuthorizationDecision.ALLOW
+        except Exception:
+            pass
+        resolved._revoked.set()
+        return media.AuthorizationDecision.DENY
+
+    outcome = render_event_span(event_id, plan, span, access, recording_context, require_access, event_context,
+                                ffprobe=ffprobe, ffmpeg=ffmpeg)
+    if (outcome.status is RenderStatus.AUTHORIZATION_DENIED
+            or require_access(event_context, event_id, "render_event_footage") is not media.AuthorizationDecision.ALLOW):
+        resolved._revoked.set()
+        return denied
+    return outcome

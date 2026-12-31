@@ -346,29 +346,28 @@ class ClipTests(ClipFixture, unittest.TestCase):
         self.assertEqual(rejected.gaps[0].reason, GapReason.RESOURCE_LIMIT)
 
 
-@unittest.skipUnless(all(TOOLS.values()), "requires local FFmpeg and FFprobe")
-class GeneratedClipTests(ClipFixture, unittest.TestCase):
-    def test_nominal_2400_frame_clip_and_fresh_adjacent_unit_consumption(self):
-        # One continuous source produces exactly four full segments plus an independently
-        # inspected tail so the first excluded frame is present in the archive.
+class GeneratedClipFixture(ClipFixture):
+    def generate(self, count):
         profile = marked.timing.Profile(1, width=marked.WIDTH, height=marked.HEIGHT)
         with subprocess.Popen([TOOLS["ffmpeg"], "-v", "error", *profile.encoder_args(), "-f", "segment",
                                "-segment_time", "30", "-reset_timestamps", "1", str(self.root / "oracle-%d.mp4")],
                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
-            marked.write_source(child.stdin, profile, self.scope, Event(), [], count=2460, paced=False)
+            marked.write_source(child.stdin, profile, self.scope, Event(), [], count=count, paced=False)
             self.assertEqual(child.wait(timeout=25), 0)
         records, oracle, inspection_bytes = [], {}, 0
         start = perf_counter_ns()
-        self.assertEqual(len(tuple(self.root.glob("oracle-*.mp4"))), 5)
+        batches = range((count + 599) // 600)
+        self.assertEqual(len(tuple(self.root.glob("oracle-*.mp4"))), len(batches))
         checksums = {}
-        for seq in range(5):
+        for seq in batches:
+            frames_in_segment = min(600, count - seq * 600)
             identity = replace(self.primary, segment_seq=seq)
             contents = (self.root / f"oracle-{seq}.mp4").read_bytes()
-            path = self.publish(identity, contents, duration=(30_000_000 if seq < 4 else 3_000_000))
+            path = self.publish(identity, contents, duration=frames_in_segment * 50_000)
             with self.service.open_recording(identity, self.grant) as opened:
                 frames = marked.inspect(None, deadline=monotonic() + 12, opened=opened)
                 digest, size = inspected_media_digest(opened, deadline=monotonic() + 5)
-            self.assertEqual(len(frames), 600 if seq < 4 else 60)
+            self.assertEqual(len(frames), frames_in_segment)
             self.assertEqual([frame.source.sequence for frame in frames], list(range(seq * 600, seq * 600 + len(frames))))
             self.assertEqual([((frame.presentation.pts - frame.presentation.origin_pts) * frame.presentation.time_base,
                                frame.presentation.duration_pts * frame.presentation.time_base) for frame in frames],
@@ -380,7 +379,15 @@ class GeneratedClipTests(ClipFixture, unittest.TestCase):
         inspection_ns = perf_counter_ns() - start
         with EventStore(self.path) as store:
             self.assertIs(store.apply(RUN, self.closed), StoreOutcome.APPLIED)
-        refs = replace(self.references(records, (200, 212, 520)), coverage=(Coverage(self.scope, 0, 2459),))
+        refs = replace(self.references(records, (200, 212, 520)), coverage=(Coverage(self.scope, 0, count - 1),))
+        return refs, oracle, checksums, inspection_bytes, inspection_ns
+
+
+@unittest.skipUnless(all(TOOLS.values()), "requires local FFmpeg and FFprobe")
+class GeneratedClipTests(GeneratedClipFixture, unittest.TestCase):
+    def test_nominal_2400_frame_clip_and_fresh_adjacent_unit_consumption(self):
+        # The first excluded frame must also be present in the independently inspected archive.
+        refs, oracle, checksums, inspection_bytes, inspection_ns = self.generate(2460)
         read, association = self.associate(refs)
         start = perf_counter_ns()
         clip = clips.plan_clip(IDENTITY, read, association, refs, self.catalog, self.service, self.grant,

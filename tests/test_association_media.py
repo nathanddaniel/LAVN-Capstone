@@ -185,6 +185,13 @@ class EventAssociationLoopbackTests(unittest.TestCase):
     verify_export = detector.DetectorInputLiveTests.verify_export
 
     def test_scoped_events_resolve_across_segment_boundary_and_reconnect(self):
+        self.run_marked_sources()
+
+    @unittest.skipUnless(os.environ.get("LAVN_RUN_EVENT_SEQUENCE") == "1", "enable the sequential Chromium opt-in")
+    def test_authorized_sequence_during_recording_indexing_and_inference(self):
+        self.run_marked_sources(sequential=True)
+
+    def run_marked_sources(self, *, sequential=False):
         first, second = CAMERAS
         run_id = uuid4().hex
         rule = EventRule(FindingKind.OBJECT, "person")
@@ -346,7 +353,7 @@ class EventAssociationLoopbackTests(unittest.TestCase):
                     self.assertTrue(all(item.reason is ClosureReason.CLEARED for camera in CAMERAS for item in closed(camera)))
                     self.assertEqual(len(events), 6)
                     self.verify_associations(archive, event_path, run_id, events, bridges, emitted, index,
-                                             readers, hosts, children, lock)
+                                             readers, hosts, children, lock, sequential=sequential)
                 finally:
                     stop.set()
                 for job in jobs:
@@ -356,7 +363,7 @@ class EventAssociationLoopbackTests(unittest.TestCase):
         self.assertTrue(all(source.process.poll() is not None for source in publishers.values()))
 
     def verify_associations(self, archive, event_path, run_id, events, bridges, emitted, index,
-                            readers, hosts, children, lock):
+                            readers, hosts, children, lock, *, sequential):
         catalog = RecordingCatalog(archive, camera_ids=CAMERAS)
         records = []
         for camera in CAMERAS:
@@ -486,8 +493,14 @@ class EventAssociationLoopbackTests(unittest.TestCase):
             self.assertIsNone(unresolved.segment_offset_us)
         self.assertEqual(event_path.read_bytes(), event_bytes)
         self.assertEqual(snapshot(index.database_path, "recordings", "*", MAX_SEGMENTS + 1), catalog_before)
-        plan_results = self.verify_retrieval(event_path, refs, rows, oracle, access, grant, operations, index, readers,
-                                             hosts, children, lock)
+        if sequential:
+            event, association = next(row for row in rows if row[0].context.camera == CAMERAS[0])
+            read = read_committed_event(event_path, event.event_id)
+            plan_results = {"sequential_playback": self.verify_sequential_playback(
+                read, association, refs, access, grant, index, readers, hosts, children, lock)}
+        else:
+            plan_results = self.verify_retrieval(event_path, refs, rows, oracle, access, grant, operations, index, readers,
+                                                 hosts, children, lock)
         self.assertEqual(event_path.read_bytes(), event_bytes)
         current_rows = snapshot(index.database_path, "recordings", "*", 32)
         self.assertTrue(all(row in current_rows for row in catalog_before))
@@ -780,6 +793,136 @@ class EventAssociationLoopbackTests(unittest.TestCase):
                                 "digest_ms": distribution(digest_latencies), "boundaries_ms": distribution(boundary_latencies),
                                 "managed_opens_and_closes": len(managed_opens), "revoked": revoked.status.value,
                                 "stale": stale.status.value, "gap": partial.gaps[0].reason.value}}
+
+    def verify_sequential_playback(self, read, association, refs, access, grant, index, readers, hosts, children, lock):
+        import event_sequence_fixture as sequence
+        from experiments import event_clips as clips
+
+        self.assertTrue(sequence.browser.BROWSER_AVAILABLE, "set LAVN_TEST_BROWSER for the isolated browser opt-in")
+        source = association.anchors[0].detector.source
+        event_id = read.event.confirmation.event_id
+        allowed = Event()
+        allowed.set()
+
+        def event_policy(_context, requested, action):
+            return (AuthorizationDecision.ALLOW if allowed.is_set() and requested == event_id and action in
+                    ("read_event_clip", "render_event_footage", "play_event_artifact") else AuthorizationDecision.DENY)
+
+        # Bound the 1080p sample on both sides of the independently inspected cut.
+        # Excluded fixture evidence outside the pair remains explicit in the logical clip.
+        first, second = sorted((record for record in refs.recordings if record.identity.camera_id == CAMERAS[0]),
+                               key=lambda record: record.identity.segment_seq)[:2]
+        cut = second.frames[0].source.sequence
+        self.assertEqual(first.frames[-1].source.sequence + 1, cut)
+        omitted = (SourceFrame(source.scope, cut - 61), SourceFrame(source.scope, cut + 80))
+        limited = replace(refs, recordings=tuple(replace(record, frames=tuple(
+            frame for frame in record.frames if frame.source not in omitted)) for record in refs.recordings))
+        started = perf_counter_ns()
+        clip = clips.plan_clip(event_id, read, association, limited, access._catalog, access, grant, event_policy, grant)
+        plan_ms = (perf_counter_ns() - started) / 1e6
+        self.assertEqual(clip.status, clips.ClipStatus.PARTIAL, clip)
+        left = next(unit for unit in clip.units if unit.span.last_sequence == cut - 1)
+        right = next(unit for unit in clip.units if unit.span.first_sequence == cut)
+        self.assertEqual((left.span.first_sequence, right.span.last_sequence), (cut - 60, cut + 79))
+        self.assertEqual(left.end_us, right.start_us)
+
+        def indexes():
+            return {camera: self.archived(index, camera) for camera in CAMERAS}
+
+        def recorder_pids():
+            with lock:
+                return {camera: group[-1].pid for camera, group in children.items()}
+
+        def approaching_publication():
+            now = time_ns() // 1000
+            return any(22_000_000 <= now - max(row.file.published_utc_us for row in rows) <= 27_000_000
+                       for rows in indexes().values())
+
+        original_indexes = indexes()
+        original_pids = recorder_pids()
+        self.wait(approaching_publication, "a disposable recorder approaching its next publication", 36)
+        delivery_indexes = indexes()
+        admissions = {cam: readers[cam].slot.snapshot()[3]["admitted"] for cam in CAMERAS}
+        inference = {cam: hosts[cam].telemetry()[0]["completed"] for cam in CAMERAS}
+        process = detector.psutil.Process(os.getpid())
+        baseline_children = {child.pid for child in process.children()}
+        stop_sampling = Event()
+        memory = {"parent_rss_bytes": 0, "new_native_rss_bytes": 0, "simultaneous_new_native": 0}
+        native_pids = set()
+        handles = []
+
+        def sample():
+            while not stop_sampling.is_set():
+                rss = count = 0
+                for child in process.children():
+                    try:
+                        if (child.pid not in baseline_children and child.name().lower().startswith(("ffmpeg", "ffprobe"))):
+                            native_pids.add(child.pid)
+                            rss += child.memory_info().rss
+                            count += 1
+                    except detector.psutil.Error:
+                        continue
+                memory["new_native_rss_bytes"] = max(memory["new_native_rss_bytes"], rss)
+                memory["simultaneous_new_native"] = max(memory["simultaneous_new_native"], count)
+                memory["parent_rss_bytes"] = max(memory["parent_rss_bytes"], process.memory_info().rss)
+                stop_sampling.wait(0.05)
+
+        def revoke():
+            self.assertTrue(server.sequence.active.artifact.fresh())
+            headers = historical.sign_in(server, token) | {"Range": "bytes=0-7"}
+            for unit in (left, right):
+                route = historical.media_path(unit.span.identity)
+                self.assertEqual(historical.request(server, "GET", route)[0], 401)
+                status, _, data = historical.request(server, "GET", route, headers)
+                self.assertEqual((status, data[4:8]), (206, b"ftyp"))
+            allowed.clear()
+
+        grant = DevelopmentGrant(recordings=frozenset({left.span.identity, right.span.identity}))
+        with sequence.presentation(access._catalog, grant, event_id, clip, left, right, event_policy,
+                                   ffmpeg=faults.FFMPEG, ffprobe=faults.FFPROBE) as (server, token):
+            managed_open = server.media.open_recording
+
+            def observe_handle(*args):
+                for prior in handles:
+                    with self.assertRaises(MediaHandleClosed):
+                        _ = prior.descriptor
+                handles.append(managed_open(*args))
+                return handles[-1]
+
+            sampler = Thread(target=sample)
+            sampler.start()
+            try:
+                with patch.object(server.media, "open_recording", side_effect=observe_handle):
+                    report = sequence.observe_chromium(server, token, source.scope, revoke)
+            finally:
+                stop_sampling.set()
+                sampler.join()
+        self.assertIsNone(server.sequence.active)
+        self.assertEqual(len(handles), 6)
+        for handle in handles:
+            with self.assertRaises(MediaHandleClosed):
+                _ = handle.descriptor
+        self.assertEqual([row["frames"] for row in server.sequence.measurements], [60, 80])
+        after = indexes()
+        delivery_publications = {cam: len(after[cam]) - len(delivery_indexes[cam]) for cam in CAMERAS}
+        self.assertTrue(any(count > 0 for count in delivery_publications.values()), delivery_publications)
+        admissions = {cam: readers[cam].slot.snapshot()[3]["admitted"] - admissions[cam] for cam in CAMERAS}
+        inference = {cam: hosts[cam].telemetry()[0]["completed"] - inference[cam] for cam in CAMERAS}
+        self.assertTrue(all(count > 0 for counters in (admissions, inference) for count in counters.values()))
+        self.wait(lambda: all(len(indexes()[cam]) > len(original_indexes[cam]) for cam in CAMERAS),
+                  "both recorders continuing to publish across sequential delivery", 30)
+        self.assertEqual(recorder_pids(), original_pids)
+        self.assertTrue(all(group[-1].poll() is None for group in children.values()))
+        final_indexes = indexes()
+        indexed = {cam: len(final_indexes[cam]) - len(original_indexes[cam]) for cam in CAMERAS}
+        self.assertTrue(native_pids)
+        self.assertFalse(native_pids & {child.pid for child in process.children()})
+        return report | {"source_cut": cut, "plan_ms": plan_ms, "catalog_lookups": clip.catalog_lookups,
+                         "requested_us": clip.request.duration_us, "verified_us": clip.verified_us,
+                         "managed_opens": len(handles), "units": server.sequence.measurements, "admissions": admissions,
+                         "inference": inference, "indexed_during": delivery_publications, "indexed_across": indexed,
+                         "memory": memory,
+                         "native_pids_sampled": len(native_pids), "historical": [401, 206]}
 
     def verify_logical_clip(self, selections, refs, access, grant, wait_for_publications, readers, hosts, index,
                             children, lock):

@@ -6,7 +6,7 @@ from fractions import Fraction
 from os import environ, getpid
 from pathlib import Path
 import json
-from queue import Queue
+from queue import Empty, Queue
 import re
 from secrets import token_urlsafe
 import shutil
@@ -110,14 +110,51 @@ def prepare(event_id, plan, span, access, recording_context, authorize_event, ev
     started = perf_counter_ns()
     rendered = render_event_span(event_id, plan, span, access, recording_context, authorize_event, event_context,
                                  ffmpeg=ffmpeg, ffprobe=ffprobe)
-    rendering_ns = perf_counter_ns() - started
+    def authorize():
+        if not _event_allowed(authorize_event, event_context, event_id):
+            raise PlaybackError("authorization denied")
+        try:
+            access._authorize_read(span.identity, recording_context)
+        except MediaAccessError:
+            raise PlaybackError("authorization denied") from None
+
+    return _convert(rendered, lambda: (plan, span), ffmpeg, ffprobe, perf_counter_ns() - started, authorize)
+
+
+def prepare_clip_unit(event_id, resolved, access, recording_context, authorize_event, event_context, *,
+                      ffmpeg, ffprobe):
+    from experiments.event_clips import _require_clip_access, render_clip_unit
+
+    started = perf_counter_ns()
+    rendered = render_clip_unit(event_id, resolved, access, recording_context, authorize_event, event_context,
+                                ffmpeg=ffmpeg, ffprobe=ffprobe)
+
+    def authorize():
+        try:
+            if resolved._revoked.is_set() or not _event_allowed(authorize_event, event_context, event_id):
+                raise MediaAccessError
+            identity = rendered.artifact.evidence.span.identity
+            _require_clip_access(event_id, authorize_event, event_context, access, recording_context, (identity,))
+        except MediaAccessError:
+            resolved._revoked.set()
+            raise PlaybackError("authorization denied") from None
+
+    # The lease supplies provenance and the original expiry after the trusted render.
+    return _convert(rendered, lambda: (resolved._plan, resolved._plan.spans[0]), ffmpeg, ffprobe,
+                    perf_counter_ns() - started, authorize, check_grant=True)
+
+
+def _convert(rendered, provenance, ffmpeg, ffprobe, rendering_ns, authorize, *, check_grant=False):
     if rendered.status is not RenderStatus.RENDERED:
         raise PlaybackError(rendered.status.value)
     artifact = rendered.artifact
+    plan, span = provenance()
     lease = plan._handoff
     deadline = monotonic() + MAX_CONVERSION_SECONDS
 
     def check():
+        if check_grant:
+            authorize()
         now = _read_clock(lease.clock_ns)
         if (lease.owner() is not plan or lease.process_id != getpid() or now is None
                 or not lease.budget.last_clock_ns <= now < lease.expires_ns or monotonic() >= deadline):
@@ -154,12 +191,7 @@ def prepare(event_id, plan, span, access, recording_context, authorize_event, ev
             raise PlaybackError("independent media verification failed") from error
         verify_ns = perf_counter_ns() - started
     check()
-    if not _event_allowed(authorize_event, event_context, event_id):
-        raise PlaybackError("authorization denied")
-    try:
-        access._authorize_read(span.identity, recording_context)
-    except MediaAccessError:
-        raise PlaybackError("authorization denied") from None
+    authorize()
     now = check()
     lifetime = monotonic() + min(ARTIFACT_LIFETIME_SECONDS, (lease.expires_ns - now) / 1e9)
     derivative = Derivative(artifact.evidence, proof.media_sha256, bytes(encoded), artifact.frame_duration_us,
@@ -249,7 +281,7 @@ def presentation(catalog, grant, artifact, event_policy):
 
 def observe_chromium(server, token, artifact, revoke, *, invalidated_session=False, wait_for_host=False):
     """Observe actual presented frames through Chromium DevTools, then revoke at the host."""
-    from test_association_media import CAMERAS, detector
+    from test_association_media import CAMERAS
 
     first = artifact.evidence.first.source
     config = dict(origin=server.origin, token=token, run=first.scope.fixture_run,
@@ -257,6 +289,12 @@ def observe_chromium(server, token, artifact, revoke, *, invalidated_session=Fal
                   first=first.sequence, count=artifact.frames, step=artifact.frame_us / 1_000_000,
                   partial=bool(artifact.evidence.gaps), invalidated_session=invalidated_session,
                   revocation_wait_ms=10_000 if wait_for_host else 5_000)
+    return observe_browser(config, "event_artifact_browser.mjs", min(artifact.lifetime + 2, monotonic() + 17), revoke)
+
+
+def observe_browser(config, driver_script, deadline, host_checkpoint):
+    from test_association_media import detector
+
     with TemporaryDirectory(prefix="lavn-event-browser-profile-") as profile:
         browser = subprocess.Popen([environ["LAVN_TEST_BROWSER"], "--headless=new", "--remote-debugging-port=0",
                                     f"--user-data-dir={profile}", "--no-first-run", "--disable-background-networking",
@@ -265,14 +303,13 @@ def observe_chromium(server, token, artifact, revoke, *, invalidated_session=Fal
                                     "--autoplay-policy=no-user-gesture-required", "about:blank"],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            deadline = min(artifact.lifetime + 2, monotonic() + 17)
             port_file = Path(profile) / "DevToolsActivePort"
             while not port_file.is_file() and browser.poll() is None and monotonic() < deadline:
                 sleep(0.025)
             if not port_file.is_file():
                 raise PlaybackError("Chromium DevTools port unavailable")
             port, *_ = port_file.read_text(encoding="ascii").splitlines()
-            with subprocess.Popen(["node", str(Path(__file__).with_name("event_artifact_browser.mjs")), port],
+            with subprocess.Popen(["node", str(Path(__file__).with_name(driver_script)), port],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, encoding="utf8") as driver:
                 lines = Queue(maxsize=32)
@@ -295,7 +332,10 @@ def observe_chromium(server, token, artifact, revoke, *, invalidated_session=Fal
                     resources = None
                     diagnostics = []
                     while True:
-                        line = lines.get(timeout=max(0, deadline - monotonic()))
+                        try:
+                            line = lines.get(timeout=max(0, deadline - monotonic()))
+                        except Empty:
+                            raise PlaybackError("Chromium observer deadline: " + "\n".join(diagnostics)[-2000:]) from None
                         if line is None:
                             break
                         if line == "REVOKE":
@@ -312,7 +352,7 @@ def observe_chromium(server, token, artifact, revoke, *, invalidated_session=Fal
                                         continue
                                 resources = {"sampled_chromium_processes": sampled, "chromium_rss_bytes": rss,
                                              "chromium_cpu_s": round(cpu, 3)}
-                            revoke()
+                            host_checkpoint()
                         elif line.startswith("{"):
                             report = json.loads(line)
                         else:
