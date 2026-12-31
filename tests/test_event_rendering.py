@@ -26,8 +26,7 @@ FFMPEG, FFPROBE = marked.faults.FFMPEG, marked.faults.FFPROBE
 OTHER_EVENT = "f" * 32
 
 
-@unittest.skipUnless(FFMPEG and FFPROBE, "requires local FFmpeg and FFprobe")
-class RenderingTests(RetrievalFixture, unittest.TestCase):
+class RenderingFixture(RetrievalFixture):
     use_native_boundaries = True
 
     def setUp(self):
@@ -79,6 +78,9 @@ class RenderingTests(RetrievalFixture, unittest.TestCase):
         with self.assertRaises(MediaHandleClosed):
             _ = handle.descriptor
 
+
+@unittest.skipUnless(FFMPEG and FFPROBE, "requires local FFmpeg and FFprobe")
+class RenderingTests(RenderingFixture, unittest.TestCase):
     def test_generated_complete_non_keyframe_range_pixels_markers_and_timing(self):
         plan = self.plan_for()
         self.assertEqual((plan.spans[0].start_us, plan.spans[0].end_us), (50_000, 1_000_000))

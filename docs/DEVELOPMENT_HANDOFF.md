@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P3 Phase 3C Increment 6 passed synthetic Windows feasibility for bounded, authorized rendering of a single verified event-footage span. Increment 5 retains its PASS for authorized consumption, Increment 4 for bounded retrieval planning with explicit gaps, and Increment 3 for discrete read-only association. Increments 1 and 2 retain their PASS for bounded event confirmation, idempotent event persistence and explicit restart recovery. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production model selection, formal verification and Raspberry Pi testing remain open.
+**Status.** P3 Phase 3C Increment 7 passed synthetic Windows feasibility for authorized single-span event-artifact playback in Chromium. Increment 6 retains its PASS for source-bound single-span rendering, Increment 5 for authorized consumption, Increment 4 for bounded retrieval planning with explicit gaps, and Increment 3 for discrete read-only association. Increments 1 and 2 retain their PASS for bounded event confirmation, idempotent event persistence and explicit restart recovery. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production model selection, formal verification and Raspberry Pi testing remain open.
 
 **Evidence.** Current behavior is based on the source and tests. The latest timing evidence uses generated media and disposable loopback archives. Earlier physical-camera, VLC, probe and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -73,6 +73,73 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and live and historical deployment, LAN access, production rolling retention, capture-UTC calibration, audio, inference, events, the integrated dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P3 Phase 3C Increment 7 authorized event-artifact browser playback
+
+**Recovered baseline.** The clean baseline was `43a6e6c`. The established indexing gate passed in 5.022 s with 180 archived rows and batches of four. Registration took 178.30 ms during the 150 ms held probe. Pre-change rendering passed 11/11 in 12.658 s and consumption passed 12/12 in 1.329 s. The interrupted execution left a test-only converter, delivery fixture and Chromium driver, plus a rendering fixture shared by the new tests. There were no completed playback logs or matching abandoned native-media workers or disposable playback paths at resumption.
+
+**Trusted handoff and conversion.** Only the original authorized `render_event_span` can supply the lossless reference. The fixture accepts an original process-local plan and selected span through that renderer. The derivative keeps the event, recording and source-window provenance, original inspected media digest, frame count, exact relative timing and explicit gaps. The fixture serves only the exact derivative instance issued after successful verification. The existing managed renderer still governs source-file access. The converter reads its immutable FFV1 artifact through a private descriptor. It creates video-only fragmented MP4 with the installed FFmpeg 9.1 `libx264` encoder, baseline profile, 8-bit YUV420p, `ultrafast`, QP 16, no B-frames, a 20-frame GOP, passthrough presentation timestamps and a 1/1000 MP4 track time base. The source H.264 can contain reordered packets and begin the selected span on a non-keyframe. There is no nominal frame-rate conversion.
+
+**Independent media evidence.** The lossless reference and derivative each undergo separate FFprobe packet and strict FFmpeg decode checks. The oracle checks one video stream, matching dimensions, exact packet count, duration and rational timestamp lattice, and matches every decoded frame to its scoped marker and expected presentation timestamp. The source fixture run, camera, publisher generation and sequence encoded in all seven bands must match. Verification precedes publication. The fixture leaves unchanged the original recordings and lossless reference. FFV1 and H.264 pixels can differ. Matching marker identities and exact presentation order are the derivative evidence.
+
+**Delivery and lifetime.** A disposable `127.0.0.1` server reuses the development cookie, origin protections and byte-range parsing. Only fixture routes serve the artifact and its gap metadata. The host's event policy and existing recording grant are independently checked on every request and immediately before headers, then rechecked while writing bounded media chunks. Denials carry neither protected metadata nor artifact size or bytes. The authenticated player polls state and unloads its media and clears its coverage details on observed session or authorization loss. Previously received browser media remains outside revocation control. The derivative expires at the earlier of 15 s from verified preparation or the original plan's 30 s expiry. A timer and request-time checks drop the single server artifact. Fixture teardown revokes its routes by closing the listener and disposes of the private staging and Chromium profile.
+
+**Resource limits.** The existing 24 MiB lossless input, 180-frame and 1920 × 1080 caps remain. The derivative is bounded to 8 MiB, conversion and verification share a 12 s deadline, each child is bounded to 7 s or the remaining operation time, and every stage checks the original plan expires at its original deadline. The source and target use delete-on-close staging. One media delivery is active at a time and each HTTP response uses the existing connection and request bounds. The fixture uses no persistent artifact cache or public event route. The 32 MiB FFmpeg allocation ceiling is per allocation. Chromium process-tree RSS samples are cumulative across the sampled processes and can count shared pages more than once. They are not peak RSS, an OS limit or native FFmpeg memory evidence.
+
+**Reproduction.** Tests used Windows build 26300 on an AMD Ryzen 5 7520U, Python 3.12.2, FFmpeg/FFprobe 9.1, Node 24.22.0, Chrome 159.0.8154.113, and MediaMTX 1.23.0. Put the native tools on PATH and set `LAVN_TEST_BROWSER` to the local Chrome executable. Logs are under `$env:TEMP/lavn-event-browser`. Run the opt-in and default suites separately.
+
+```powershell
+py -B -m unittest discover -s tests -p test_live_recording_index.py -k test_large_archive_yields_to_live_notifications_and_uses_bounded_work -v
+py -u -B -m unittest discover -s tests -p test_event_browser.py -v
+$env:LAVN_RUN_EVENT_ASSOCIATION = '1'
+$env:LAVN_RUN_EVENT_BROWSER = '1'
+py -u -B -m unittest discover -s tests -p test_association_media.py -v
+Remove-Item Env:LAVN_RUN_EVENT_ASSOCIATION, Env:LAVN_RUN_EVENT_BROWSER
+py -u -B -m unittest discover -s tests -v
+```
+
+**Focused and early integration evidence.** The first native playback run passed four cases in 10.877 s, including Chromium marker, seek and revocation checks. Five focused cases passed in 16.855 s after adding explicit browser session invalidation. The first isolated two-camera run reached browser playback completion, then failed in 132.881 s while the host waited for *both* recorders to publish before revoking the browser grant (`live.log`). The corrected fixture requires a demonstrated publication during authorized browser delivery, fresh detector and inference progress from both cameras, and a publication from each camera across the experiment. It verifies recorder PIDs before and after. The no-browser rendering, event and historical playback assertions retain their prior coverage. The plan, media and artifact limits stay at their original values.
+
+| Focused suite (`py -u -B -m unittest discover -s tests -p test_NAME.py -v`) | Observed result |
+| --- | --- |
+| `event_browser` | Final 7/7 in 20.322 s (`event-browser-final.log`), including malformed staging and interrupted-browser cleanup |
+| `event_rendering`, `event_consumption`, `event_retrieval` | 11/11 in 14.555 s, 12/12 in 2.298 s, 11/11 in 2.616 s |
+| `event_association`, `event_persistence` | 8/8 in 0.228 s and 10/10 in 1.510 s |
+| `recording_catalog`, `recording_media_queries`, `live_recording_index` | 13/13 in 3.804 s, 13/13 in 3.370 s, 13/13 in 7.936 s |
+| `recording_media`, `recording_packet_seek`, `recording_decoder` | 22/23 in 1.488 s, 12/13 in 2.825 s, 10/11 in 4.729 s, with one platform skip each |
+| `recording`, `recording_http` | 18/18 in 3.483 s and 14/14 in 8.635 s |
+
+**Full regression.** Default Windows discovery passed 355 of 400 in 334.295 s with 45 declared skips (`default.log`). Chromium event and historical playback ran, and the 150 ms catalog-query case passed without changing its budget. The final focused rerun covered the browser driver option added for the separate authorized delivery observation. Production scripts and both SQLite schemas stayed unchanged.
+
+**Chromium and two-camera results.** The final isolated opt-in passed both cases in 136.730 s (`live-verified.log`). At 1920 × 1080, the verified partial span contained source ordinals 80–149 at 50 ms spacing. Source ordinal 150 remained an explicit unresolved gap and did not enter the derivative. Independent packet, timestamp, and marker inspection verified all 70 frames. Chromium confirmed ordinals 80, 115 and 149 at media times 0, 1.750 and 3.450 s, paused, resumed after the interior seek, and ended at 3.500 s. Its callback observed 38 distinct ordinals. The trace includes a deliberate seek, left 32 source ordinals unobserved, and recorded zero jumps in the browser callback counter. The media request returned 206 and a new request after event revocation returned 403 without artifact headers or body. The player cleared the media source and protected gap state. The smaller non-keyframe fixture independently verified all 20 selected frames, and Chromium observed 13 distinct ordinals including 1, 11 and 20 before completing at 1.000 s. It measured 298.3 ms to first frame. A separate browser test rotated the session and verified HTTP 401 and cleared playback state.
+
+| 1080p browser experiment | Measured result |
+| --- | --- |
+| Verified FFV1 rendering | 2,905.342 ms |
+| H.264 conversion | 280.449 ms |
+| Independent reference and derivative verification | 835.752 ms |
+| Chromium first presented frame, from media source assignment | 395.200 ms |
+| Browser presentation duration and derivative size | 3.500 s and 70,572 bytes |
+| Chromium process sample at completion | 11 processes, 888,553,472 bytes summed RSS, 6.953 s accumulated CPU |
+| Concurrent activities during browser delivery | 21 detector admissions and 21 completed inferences per camera. Camera A indexed one new recording during authorized delivery. |
+| Recorder and historical retrieval isolation | Both cameras indexed one new recording across the experiment with unchanged worker PIDs. Five finalized exports passed strict decoding. Historical requests remained 401 and 206 without and with authorization. |
+
+The fixture checked the event database bytes and previously committed recording rows and verified `integrity_check` and `foreign_key_check` on both databases. The detector uses the existing single-frame handoff. Measurements apply to the bounded synthetic run and do not establish steady-state capacity. The two-camera resource sample excludes the native conversion process, and its Chromium RSS is a snapshot rather than a peak. Previously buffered media remains outside revocation control.
+
+| Criterion | Windows synthetic evidence |
+| --- | --- |
+| BP-1 | **PASS.** Conversion starts with the original verified renderer operation, and the server verifies exact issuance before admitting the product. Copied plans and artifact copies are rejected. |
+| BP-2 | **PASS.** Native tests produced H.264 MP4 and preserved the original fixture recording bytes. The source snapshot and lossless input stay read-only throughout conversion. |
+| BP-3 | **PASS.** Packet and strict decode evidence independently verified all expected markers, frame times, duration and endpoint exclusion on the reference and derivative. |
+| BP-4 | **PASS.** Chromium showed the expected first, interior seek and last markers and confirmed pause, resume and completion. Its separate observation count records frames not observed by its callback. |
+| BP-5 | **PASS.** Session, event and exact recording grants independently protect metadata and media. Tests verified denial before range metadata, policy failure and live browser loss of authorization. |
+| BP-6 | **PASS.** Invalid or copied input, original-plan expiry, revocation, malformed output and independent verification mismatches failed closed. |
+| BP-7 | **PASS.** Output overflow and deadline checks stopped preparation. Failed staging and interrupted Chromium tests verified cleanup. Completed delivery releases its artifact slot. |
+| BP-8 | **PASS.** Chromium identifies a partial span and its unresolved gaps. The native oracle verifies only the selected frame run. |
+| BP-9 | **PASS.** Both detectors and model hosts advanced during the browser session. One recording indexed during authorized delivery and both recorders indexed across the experiment with unchanged PIDs. Historical authorized retrieval and strict decoding stayed operational. |
+| BP-10 | **PASS.** Focused and full regressions, syntax, whitespace, read-only scope, database integrity, staged-file, worker and browser-profile cleanup checks passed. |
+
+**Overall verdict.** PASS for synthetic Windows feasibility toward CLP-1 / VT-5. The smallest next step is to measure this same bounded, verified single-span path on a Raspberry Pi with the disposable marker fixture and concurrent recording before selecting a production delivery format. Production event delivery, formal verification, capture UTC, physical-camera behavior and Raspberry Pi deployment remain open. NET-2 remains 5 ± 1 fps, RM-7 remains PARTIAL PASS, and production automatic retention deletion stays disabled.
 
 ### P3 Phase 3C Increment 6 authorized single-span event-footage rendering
 
@@ -2158,10 +2225,10 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | P3 authorized delivery of one verified artifact to a disposable local player. | Revalidate the event grant at the delivery boundary and verify the first and last presented frames and elapsed media time against the lossless reference. Preserve stale, denied, changed-version and gap outcomes. |
+| 1 | P3 characterize the verified single-span playback path on Raspberry Pi using the disposable marker fixture. | Measure resource and first-frame limits during concurrent recording before selecting a production delivery format. Preserve authorization, frame identity, timing and explicit gap outcomes. |
 | 2 | Deploy on the Raspberry Pi 5 and verify physical recovery and model profiles. | Check camera profiles, ONVIF discovery, 1080p and inference capacity, and POSIX SIGTERM cleanup. Measure useful detection throughput with recording active before choosing production model settings. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 3 | Verify retention capacity and relay isolation on the target. | Measure actual bitrate, usable storage, buffered and staged growth, and write endurance. Establish operating headroom and validate least-privilege deployment. Evaluate safe POSIX deletion and power-loss recovery on disposable target storage as separate work before any production activation or formal VT-6. |
 | 4 | Revisit source timing when authorized camera and target testing are available. | Characterize sender clock and exposure-to-encoder delay with a synchronized optical reference. Use a packet audit hook or trace only if a capture-time requirement justifies it. |
 | 5 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** Verify delivery of one authorized, verified span to a disposable local player. Use the lossless artifact as the frame and presentation-timing reference and recheck the event grant at delivery. Preserve stale, changed-media and gap outcomes. Keep NanoDet as the provisional experimental selection and YOLOX-S as a reference. The future setup wizard should offer a recommended default and compatible user-selected models. Preserve the formal NET-2 baseline. Classical motion detection remains optional. Raspberry Pi inference, storage behavior and process isolation, physical-camera recovery, formal detection accuracy and security verification remain open.
+**Next milestone.** Measure one verified single-span playback path on Raspberry Pi with disposable marked media and concurrent recording. Use the lossless reference to preserve frame and timing evidence while evaluating latency and memory. Keep NanoDet as the provisional experimental selection and YOLOX-S as a reference. The future setup wizard should offer a recommended default and compatible user-selected models. Preserve the formal NET-2 baseline. Classical motion detection remains optional. Raspberry Pi inference, storage behavior and process isolation, physical-camera recovery, formal detection accuracy and security verification remain open.

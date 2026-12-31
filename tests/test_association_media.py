@@ -486,7 +486,8 @@ class EventAssociationLoopbackTests(unittest.TestCase):
             self.assertIsNone(unresolved.segment_offset_us)
         self.assertEqual(event_path.read_bytes(), event_bytes)
         self.assertEqual(snapshot(index.database_path, "recordings", "*", MAX_SEGMENTS + 1), catalog_before)
-        plan_results = self.verify_retrieval(event_path, refs, rows, oracle, access, grant, operations, index, readers)
+        plan_results = self.verify_retrieval(event_path, refs, rows, oracle, access, grant, operations, index, readers,
+                                             hosts, children, lock)
         self.assertEqual(event_path.read_bytes(), event_bytes)
         current_rows = snapshot(index.database_path, "recordings", "*", 32)
         self.assertTrue(all(row in current_rows for row in catalog_before))
@@ -530,7 +531,8 @@ class EventAssociationLoopbackTests(unittest.TestCase):
                                       for _, result in rows for item in result.anchors],
                           "historical": [401, 206]}), flush=True)
 
-    def verify_retrieval(self, event_path, refs, rows, oracle, access, grant, operations, index, readers):
+    def verify_retrieval(self, event_path, refs, rows, oracle, access, grant, operations, index, readers,
+                         hosts, children, lock):
         operations.clear()
         latencies, expected_plans = [], []
         access_counts = []
@@ -753,14 +755,96 @@ class EventAssociationLoopbackTests(unittest.TestCase):
             rendered.append(render_one(fresh, span))
         self.assertEqual(sorted((row["camera"], row["segment"]) for row in rendered),
                          [(CAMERAS[0], 1), (CAMERAS[1], 0)])
+        playback = None
+        if os.environ.get("LAVN_RUN_EVENT_BROWSER") == "1":
+            self.wait(approaching_rollovers, "browser experiment approaching two recorder rollovers", 38)
+            playback = self.verify_browser_playback(render_selections, refs, access, grant, index, readers, hosts,
+                                                    children, lock)
         return {"planning_ms": distribution(latencies), "managed_opens_and_catalog_lookups": access_counts,
                 "spans": expected_plans, "missing_source_sequence": interior,
                 "partial_spans": len(partial.spans), "denied": denied.status.value,
                 "held_plan_seconds": held_seconds,
                 "indexed_during_held_plan": indexed, "admitted_during_held_plan": advanced,
+                "browser_playback": playback,
                 "rendering": {"normal": rendered, "held": held_render, "denied": denied_render.status.value,
                               "closed_source_handles": len(render_handles)},
                 "consumption": {"spans": consumed_spans, "latency_ms": distribution(consumption_latencies),
                                 "digest_ms": distribution(digest_latencies), "boundaries_ms": distribution(boundary_latencies),
                                 "managed_opens_and_closes": len(managed_opens), "revoked": revoked.status.value,
                                 "stale": stale.status.value, "gap": partial.gaps[0].reason.value}}
+
+    def verify_browser_playback(self, selections, refs, access, grant, index, readers, hosts, children, lock):
+        import event_browser_fixture as browser
+
+        self.assertTrue(browser.BROWSER_AVAILABLE, "set LAVN_TEST_BROWSER for the isolated browser opt-in")
+        read, association, chosen = next(row for row in selections if row[2].identity.camera_id == CAMERAS[1])
+        source = association.anchors[0].detector.source
+        omitted = source.sequence + 70
+        limited = replace(refs, recordings=tuple(replace(row, frames=tuple(frame for frame in row.frames
+                                                if frame.source != SourceFrame(source.scope, omitted)))
+                                                for row in refs.recordings))
+        event_id = read.event.confirmation.event_id
+        event_grant = object()
+        executables = {"ffprobe": faults.FFPROBE, "ffmpeg": faults.FFMPEG}
+        allowed = Event()
+        allowed.set()
+
+        def event_policy(context, requested, action):
+            controlled_render = context is event_grant and action == "render_event_footage"
+            authenticated_delivery = action == "play_event_artifact"
+            return AuthorizationDecision.ALLOW if (allowed.is_set() and requested == event_id
+                and (controlled_render or authenticated_delivery)) else AuthorizationDecision.DENY
+
+        def indexes():
+            return {camera: len(self.archived(index, camera)) for camera in CAMERAS}
+
+        def pids():
+            with lock:
+                return {camera: group[-1].pid for camera, group in children.items()}
+
+        original_counts = indexes()
+        original_pids = pids()
+        plan = plan_event_retrieval(read, association, limited, access, grant, **executables)
+        self.assertEqual(plan.status, PlanStatus.PARTIAL)
+        span = plan.spans[0]
+        self.assertEqual((span.identity, span.first_sequence, span.last_sequence),
+                         (chosen.identity, source.sequence, omitted - 1))
+        artifact = browser.prepare(event_id, plan, span, access, grant, event_policy, event_grant, **executables)
+        admitted = {camera: readers[camera].slot.snapshot()[3]["admitted"] for camera in CAMERAS}
+        completed = {camera: hosts[camera].telemetry()[0]["completed"] for camera in CAMERAS}
+        delivery_counts = indexes()
+
+        def revoke():
+            def published_during_delivery():
+                current = indexes()
+                return any(current[cam] > delivery_counts[cam] for cam in CAMERAS)
+
+            wait = min(8, max(0, artifact.lifetime - monotonic() - 1.5))
+            self.wait(published_during_delivery, "an indexed publication during authorized artifact delivery", wait)
+            self.assertTrue(artifact.fresh(), "revocation must precede artifact expiry")
+            allowed.clear()
+
+        with browser.presentation(access._catalog, DevelopmentGrant(recordings=frozenset({span.identity})),
+                                  artifact, event_policy) as (server, token):
+            report = browser.observe_chromium(server, token, artifact, revoke, wait_for_host=True)
+            headers = historical.sign_in(server, token) | {"Range": "bytes=0-7"}
+            status, _, data = historical.request(server, "GET", historical.media_path(span.identity), headers)
+            self.assertEqual((status, data[4:8]), (206, b"ftyp"))
+        self.assertIsNone(server.artifact)
+        advanced = indexes()
+        during = {camera: advanced[camera] - delivery_counts[camera] for camera in CAMERAS}
+        self.assertTrue(any(count > 0 for count in during.values()), during)
+        fresh_frames = {camera: readers[camera].slot.snapshot()[3]["admitted"] - admitted[camera] for camera in CAMERAS}
+        fresh_results = {camera: hosts[camera].telemetry()[0]["completed"] - completed[camera] for camera in CAMERAS}
+        self.assertTrue(all(value > 0 for value in fresh_frames.values()))
+        self.assertTrue(all(value > 0 for value in fresh_results.values()))
+        self.wait(lambda: all(indexes()[cam] > original_counts[cam] for cam in CAMERAS),
+                  "both recorders continuing to publish across the browser experiment", 20)
+        self.assertEqual(pids(), original_pids)
+        self.assertTrue(all(group[-1].poll() is None for group in children.values()))
+        final_counts = indexes()
+        return report | {"render_ms": artifact.stages_ns[0] / 1e6, "convert_ms": artifact.stages_ns[1] / 1e6,
+                         "verify_ms": artifact.stages_ns[2] / 1e6, "bytes": len(artifact.contents),
+                         "indexed_during_delivery": during,
+                         "indexed_before_cleanup": {cam: final_counts[cam] - original_counts[cam] for cam in CAMERAS},
+                         "fresh_admissions": fresh_frames, "fresh_inference": fresh_results}
