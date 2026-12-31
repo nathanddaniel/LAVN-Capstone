@@ -9,7 +9,7 @@ from secrets import token_urlsafe
 import sqlite3
 import subprocess
 from sys import getsizeof
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from time import monotonic, monotonic_ns, perf_counter_ns, sleep
 import unittest
 from unittest.mock import patch
@@ -22,7 +22,8 @@ from test_yolox_adapter import distribution
 from camera_config import Camera
 from experiments.detector_input import DetectorProfile, DetectorReader, InputState, LatestFrame
 from experiments.event_confirmation import ClosureReason, EventConfirmation, EventRule, SourceContext
-from experiments.event_persistence import EventDelivery, EventStore, StoreOutcome
+from experiments.event_notifications import DISPATCH_NS, NotificationWorker, SinkResult
+from experiments.event_persistence import EventDelivery, EventReadStatus, EventStore, StoreOutcome, read_committed_event
 from experiments.model_adapter import Finding, FindingKind, HostState, ModelSpec, ResultFailure, TrustedRegistry
 import ingest_cameras as ingest
 from live_recording_index import LiveRecordingIndex
@@ -52,7 +53,12 @@ class EventLoopbackTests(unittest.TestCase):
     def test_persist_and_replay_while_both_recorders_run(self):
         self.run_confirmation_fixture(persist=True)
 
-    def run_confirmation_fixture(self, *, persist):
+    @unittest.skipUnless(os.environ.get("LAVN_RUN_EVENT_NOTIFICATIONS") == "1",
+                         "enable LAVN_RUN_EVENT_NOTIFICATIONS for the local test sink")
+    def test_notifications_dispatch_while_both_recorders_run(self):
+        self.run_confirmation_fixture(persist=True, notify=True)
+
+    def run_confirmation_fixture(self, *, persist, notify=False):
         first, second = cameras = detector.CAMERAS
         expected = {
             first: ["confirmed", "cleared", "confirmed", "source_invalidated",
@@ -113,6 +119,76 @@ class EventLoopbackTests(unittest.TestCase):
         additional_exports = []
         run_id = uuid4().hex
         event_path = self.root / "events.sqlite3"
+        registered, accepted = {}, {}
+        worker_stop = Event()
+        worker_outcomes = []
+        notification_lock = Lock()
+        queue_samples = deque(maxlen=32)
+
+        def queue_depth():
+            uri = event_path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=.05)) as db:
+                return db.execute("""
+                    SELECT count(*) FROM notification_outbox WHERE status IN ('pending','in_flight','retry')
+                    """).fetchone()[0]
+
+        def local_sink(notification, deadline, cancelled):
+            # Fixture-only observations. The worker's payload carries neither camera nor recording details.
+            observed = read_committed_event(event_path, notification.event_id)
+            if observed.status not in (EventReadStatus.OPEN, EventReadStatus.CLOSED):
+                return SinkResult.RETRY
+            camera = observed.event.confirmation.context.camera
+            finalized = len(self.archived(index, camera))
+            depth = queue_depth()
+            process = detector.psutil.Process(os.getpid())
+            usage = process.memory_info().rss, process.num_threads()
+            now = monotonic_ns()
+            if cancelled.is_set() or now >= deadline:
+                return SinkResult.RETRY
+            with notification_lock:
+                accepted.setdefault(notification.key, (now, deadline - DISPATCH_NS, camera, finalized,
+                                                      observed.status.value, len(notification.encode()), usage))
+                queue_samples.append(depth)
+            return SinkResult.ACCEPTED
+
+        def verify_notifications():
+            available = {item.event_id + ":confirmed": item for items in transitions.values()
+                         for item in items if item.reason is None}
+            self.assertEqual(len(available), 5)
+            self.wait(lambda: len(accepted) == len(available), "all confirmed events accepted by the local sink")
+            with closing(sqlite3.connect(event_path)) as db:
+                rows = dict(db.execute("SELECT confirmation_id, attempts FROM notification_outbox WHERE status='accepted'"))
+                self.assertEqual(db.execute("SELECT count(*) FROM notification_outbox").fetchone(), (5,))
+            self.assertEqual(rows, dict.fromkeys(available, 1))
+            self.assertEqual(set(registered), set(accepted))
+            register_samples, accept_samples, dispatch_samples = [], [], []
+            early = set()
+            payload_sizes, usages = [], []
+            for key, item in available.items():
+                when, dispatch, camera, finalized, state, payload_bytes, usage = accepted[key]
+                self.assertEqual(camera, item.context.camera)
+                self.assertGreaterEqual(when, dispatch)
+                self.assertLessEqual(when - item.confirmed_ns, 30_000_000_000)
+                self.assertGreaterEqual(registered[key], item.confirmed_ns)
+                if finalized == 0 and state == "open":
+                    early.add(camera)
+                register_samples.append(registered[key] - item.confirmed_ns)
+                accept_samples.append(when - item.confirmed_ns)
+                dispatch_samples.append(when - dispatch)
+                payload_sizes.append(payload_bytes)
+                usages.append(usage)
+            self.assertEqual(early, set(cameras))
+            self.assertEqual(queue_depth(), 0)
+            index_uri = index.database_path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(index_uri, uri=True)) as db:
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            return {"notifications": len(available), "confirmation_to_durable_observation_ms": distribution(register_samples),
+                    "confirmation_to_accept_ms": distribution(accept_samples), "dispatch_to_accept_ms": distribution(dispatch_samples),
+                    "accepted_while_open_before_first_finalization": sorted(early),
+                    "sampled_queue_peak": max(queue_samples), "final_queue_depth": 0,
+                    "payload_bytes": max(payload_sizes), "sampled_shared_process_rss": max(rss for rss, _ in usages),
+                    "sampled_shared_process_threads": max(threads for _, threads in usages)}
 
         class TimedStore(EventStore):
             def apply(self, run_id, transition):
@@ -120,10 +196,12 @@ class EventLoopbackTests(unittest.TestCase):
                 outcome = super().apply(run_id, transition)
                 persistence_ns.append(perf_counter_ns() - started)
                 persistence_outcomes[outcome.value] += 1
+                if notify and outcome is StoreOutcome.APPLIED and transition.reason is None:
+                    registered[transition.event_id + ":confirmed"] = monotonic_ns()
                 return outcome
 
         if persist:
-            event_store = TimedStore(event_path)
+            event_store = TimedStore(event_path, notifications=notify)
             self.addCleanup(event_store.close)
             self.assertIs(event_store.claim(run_id), StoreOutcome.APPLIED)
             delivery = EventDelivery(event_store, run_id)
@@ -361,6 +439,16 @@ class EventLoopbackTests(unittest.TestCase):
         with ExitStack() as cleanup:
             indexer.start()
             cleanup.callback(indexer.shutdown)
+            if notify:
+                worker = NotificationWorker(event_path, local_sink)
+                thread = Thread(target=lambda: worker_outcomes.append(worker.serve(worker_stop)), daemon=True)
+                thread.start()
+
+                def shutdown_worker():
+                    self.assertTrue(worker.shutdown(worker_stop, thread))
+                    self.assertEqual(worker_outcomes, [StoreOutcome.APPLIED])
+
+                cleanup.callback(shutdown_worker)
             for tag, camera in enumerate(cameras, 1):
                 publishers[camera] = self.publisher(camera, tag, cleanup)
             self.wait(lambda: all(len(source.references) >= 15 for source in publishers.values()), "both publishers")
@@ -411,6 +499,7 @@ class EventLoopbackTests(unittest.TestCase):
                             self.assertEqual(opened.context, closed.context)
                     if persist:
                         verify_persistence()
+                    notifications_report = verify_notifications() if notify else None
                     print(json.dumps({"per_camera": {
                         camera: {"transitions": expected[camera], "counts": {k: seen[camera, k]
                                  for k in ("positive", "negative", "failure")}, "indexed": len(archived[camera]),
@@ -419,6 +508,7 @@ class EventLoopbackTests(unittest.TestCase):
                         for camera in cameras}, "observe_ms": distribution(decision_ns), "tick_ms": distribution(tick_ns),
                         "max_shallow_state_bytes": state_peak, "baseline_s": 10, "event_consumer_s": 10,
                         "baseline_resources": baseline, "event_resources": instrumented,
+                        "notification": notifications_report,
                         "historical_statuses": [401, 206]}), flush=True)
                 finally:
                     stop.set()

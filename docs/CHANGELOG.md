@@ -9,6 +9,12 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-31 — Verify durable registration and bounded local notification delivery
+
+- **Implementation.** Added explicit experimental event-store v2 in `experiments/event_persistence.py`. New confirmations and stable-key outbox entries commit atomically. Earlier v1 stores open without migration or automatic historical alerts. Added the bounded local worker in `experiments/event_notifications.py`, interruption tests in `tests/test_event_notifications.py` and the two-camera opt-in in `tests/test_event_loopback.py`.
+- **Evidence.** The final 98.037 s Windows loopback accepted five notifications at the local sink within 94 ms of confirmation. Both cameras had an acceptance while their event was open and before their first finalized segment. Recording, indexing, model inference, strict decode and authorized historical retrieval continued. Crash tests preserved pending work and reused the same key after ambiguous sink acceptance.
+- **Verification and traceability.** NT-1 through NT-10 pass for synthetic Windows feasibility toward SYS-6 / VT-7. Focused notification tests passed 12/12, the existing confirmation and persistence loopbacks passed 2/2 in 165.864 s, and default discovery passed 389 of 436 in 435.633 s with 47 declared skips. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3d-increment-1-durable-local-notification-registration-and-delivery) records commands, stage timings, resource use, cleanup and limitations. Formal recipient delivery remains open. The next bounded test is a disposable recipient harness that verifies camera grants, revocation and receipt timing.
+
 ### 2026-12-31 — Verify authorized sequential event playback across a recording cut
 
 - **Implementation.** Added a trusted render entry point in `experiments/event_clips.py` and a disposable loopback sequence in `tests/event_sequence_fixture.py`, `tests/event_sequence_player.js` and `tests/event_sequence_browser.mjs`. Shared browser preparation and marked media fixtures in `tests/event_browser_fixture.py` and `tests/test_event_clips.py`. Added focused and standalone two-camera coverage in `tests/test_event_sequence.py` and `tests/test_association_media.py`. Original unit provenance, fresh authorization, expiry, explicit gaps and the existing render and delivery bounds protect each transition.

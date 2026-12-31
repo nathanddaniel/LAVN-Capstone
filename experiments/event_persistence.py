@@ -15,6 +15,7 @@ from .model_adapter import FindingKind, MAX_ACTIVE
 
 
 SCHEMA_VERSION = 1
+NOTIFICATION_SCHEMA_VERSION = 2
 APPLICATION_ID = 0x4C564E45  # LVNE
 BUSY_TIMEOUT_S = .05
 MAX_RECOVERY_BATCH = 32
@@ -46,6 +47,19 @@ _SCHEMA = {
     "event_open_by_run": """CREATE INDEX event_open_by_run ON events (run_id, event_id)
         WHERE terminal_id IS NULL""",
 }
+_NOTIFICATION_SCHEMA = {
+    **_SCHEMA,
+    "notification_outbox": """CREATE TABLE notification_outbox (
+        confirmation_id TEXT NOT NULL PRIMARY KEY REFERENCES events(confirmation_id),
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK(status IN ('pending','in_flight','retry','accepted','failed')),
+        attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 3),
+        due_utc_ns INTEGER NOT NULL DEFAULT 0 CHECK(due_utc_ns >= 0)
+    ) STRICT""",
+    "notification_dispatch": """CREATE INDEX notification_dispatch ON notification_outbox (due_utc_ns, confirmation_id)
+        WHERE status IN ('pending','in_flight','retry')""",
+}
+_VERSIONS = {SCHEMA_VERSION: _SCHEMA, NOTIFICATION_SCHEMA_VERSION: _NOTIFICATION_SCHEMA}
 
 
 class StoreOutcome(Enum):
@@ -179,11 +193,14 @@ def _storage_outcome(error):
 
 def _verify_schema(db):
     identity = tuple(db.execute(f"PRAGMA {key}").fetchone()[0] for key in ("application_id", "user_version"))
-    if identity != (APPLICATION_ID, SCHEMA_VERSION):
+    application, version = identity
+    if application != APPLICATION_ID or version not in _VERSIONS:
         raise EventSchemaError("unsupported event store identity or version")
-    rows = db.execute("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL LIMIT ?", (len(_SCHEMA) + 1,))
-    if dict(rows) != _SCHEMA:
+    schema = _VERSIONS[version]
+    rows = db.execute("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL LIMIT ?", (len(schema) + 1,))
+    if dict(rows) != schema:
         raise EventSchemaError("incompatible event store schema")
+    return version
 
 
 def _decode_row(event_id, row):
@@ -254,8 +271,8 @@ def read_committed_event(path, event_id):
 class EventStore:
     """One connection per caller/thread, opened only at a trusted disposable path."""
 
-    def __init__(self, path):
-        uri = Path(path).resolve().as_uri() + "?mode=rwc"
+    def __init__(self, path, *, notifications=False, create=True):
+        uri = Path(path).resolve().as_uri() + ("?mode=rwc" if create else "?mode=rw")
         self._db = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_S, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         try:
@@ -263,16 +280,19 @@ class EventStore:
                 raise EventSchemaError("event store requires DELETE journaling")
             self._db.execute("PRAGMA synchronous = FULL")
             self._db.execute("PRAGMA foreign_keys = ON")
-            if self._empty():
+            if create and self._empty():
                 with self._transaction():
                     if self._empty():
-                        for ddl in _SCHEMA.values():
+                        version = NOTIFICATION_SCHEMA_VERSION if notifications else SCHEMA_VERSION
+                        for ddl in _VERSIONS[version].values():
                             self._db.execute(ddl)
                         self._db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
-                        self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-                    _verify_schema(self._db)
+                        self._db.execute(f"PRAGMA user_version = {version}")
+                    self._version = _verify_schema(self._db)
             else:
-                _verify_schema(self._db)
+                self._version = _verify_schema(self._db)
+            if notifications and self._version != NOTIFICATION_SCHEMA_VERSION:
+                raise EventSchemaError("notifications require a version 2 disposable event store")
         except BaseException:
             self.close()
             raise
@@ -343,6 +363,9 @@ class EventStore:
                     self._db.execute(
                         "INSERT INTO events(event_id,run_id,camera,confirmation_id,confirmation) VALUES (?,?,?,?,?)",
                         (identity, run_id, transition.context.camera, identity + ":confirmed", confirmation))
+                    if self._version == NOTIFICATION_SCHEMA_VERSION:
+                        self._db.execute("INSERT INTO notification_outbox (confirmation_id) VALUES (?)",
+                                         (identity + ":confirmed",))
                 else:
                     self._db.execute("UPDATE events SET terminal_id=?, terminal=? WHERE event_id=?",
                                      (identity + ":terminal", terminal, identity))

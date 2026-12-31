@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P3 Phase 3C Increment 9 passed synthetic Windows feasibility for authorized sequential Chromium playback across one verified recording cut. Increment 8 retains its PASS for bounded logical clips and authorized unit retrieval. Increment 7 retains its PASS for single-span Chromium playback, Increment 6 for source-bound rendering, Increment 5 for authorized consumption, Increment 4 for bounded retrieval planning with explicit gaps, and Increment 3 for discrete read-only association. Increments 1 and 2 retain their PASS for bounded event confirmation, idempotent event persistence and explicit restart recovery. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production event delivery and model selection, formal verification and Raspberry Pi testing remain open.
+**Status.** P3 Phase 3D Increment 1 passed synthetic Windows feasibility for atomic notification registration and bounded delivery to a local test sink. P3 Phase 3C Increment 9 retains its PASS for authorized sequential Chromium playback across one verified recording cut. Increment 8 retains its PASS for bounded logical clips and authorized unit retrieval. Increment 7 retains its PASS for single-span Chromium playback, Increment 6 for source-bound rendering, Increment 5 for authorized consumption, Increment 4 for bounded retrieval planning with explicit gaps, and Increment 3 for discrete read-only association. Increments 1 and 2 retain their PASS for bounded event confirmation, idempotent event persistence and explicit restart recovery. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production notification and playback architecture, model selection, formal verification and Raspberry Pi testing remain open.
 
 **Evidence.** Current behavior is based on the source and tests. The latest timing evidence uses generated media and disposable loopback archives. Earlier physical-camera, VLC, probe and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -74,6 +74,66 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and live and historical deployment, LAN access, production rolling retention, capture-UTC calibration, audio, inference, events, the integrated dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P3 Phase 3D Increment 1 durable local notification registration and delivery
+
+**Requirement and measurement.** The approved blueprint's SYS-6 requirement says the system must notify the user within 30 seconds of event confirmation. VT-7 calls for timestamps at confirmation and delivery and requires generation and delivery within that interval. This experiment measures the confirmation decision's monotonic time, the collector's first monotonic observation after the registration transaction committed, worker dispatch and local test-sink acceptance. Sink acceptance is the endpoint of this experiment. Actual receipt by a user and formal SYS-6 / VT-7 remain open. Monotonic values are compared only within the same fixture run. The worker uses UTC wall time only for persisted retry scheduling and releases an implausibly far-future retry after a backward clock change. No measured time represents camera capture UTC. [Approved project blueprint, PDF pages 13, 22 and 26](_ELEC490_Group1_ProjectBlueprint.pdf)
+
+**Registration and compatibility.** A new disposable store explicitly created with `EventStore(path, notifications=True)` uses experimental schema v2. It adds a confirmation-keyed outbox and a work-selection index. The initial event row and pending row commit together in the same SQLite transaction. The key is the existing canonical `<event-id>:confirmed` and stays stable through retry and restart. Exact replays, closures and administrative recoveries use existing event semantics. A normal writer reopening v2 continues registration automatically. Existing v1 stores keep their original behavior, and an attempt to enable notifications on one is rejected. There is no migration or historical backfill. The recording index uses its existing schema.
+
+**Dispatch and privacy.** The local worker has one sink call in flight per disposable database, enforced by a process-released file lock, and processes up to eight items per batch. A committed reservation consumes one of three attempts. Retry delays are 100 and 200 ms after failed attempts. Interrupted reservations remain eligible after their saved delay, including a 300 ms delay before resolving an interrupted final attempt as failed. Before invoking the sink the worker commits and releases the SQLite transaction. Pending, in-flight, retry, accepted and failed states are durable, and a bounded batch reports whether work remains. The call receives a 500 ms monotonic deadline and stop event. The owner can wait at most one second in the shutdown helper. A synchronous sink that ignores them can retain the worker slot until it returns or the process ends. An ambiguous final attempt reports failure, regardless of whether a recipient accepted it.
+
+The fixed payload contains the event-confirmed kind and canonical idempotency key, capped at 96 bytes. Only the trusted local sink receives it. The prototype has no external provider, HTTP notification route, user-supplied instructions or media dependency. A future user-facing delivery adapter must verify the authenticated recipient's event and camera grants before sending any metadata and again after retries or recipient changes. The idempotent fixture proves duplicate suppression for that fixture after ambiguous sink acceptance. Arbitrary external delivery guarantees remain open.
+
+**Healthy two-camera trial.** The synthetic Windows loopback passed in 98.198 s initially and 98.037 s on the final run with recording-index integrity checks. Each run committed five confirmations and accepted all five at the local sink on the first attempt. Each camera had one acceptance while the event was open and before that camera's first finalized recording. The final measurements below began at the event confirmation decision.
+
+| Stage | Minimum | Median | Maximum |
+| --- | ---: | ---: | ---: |
+| Confirmation to observed durable registration | 0 ms | 0 ms | 16 ms |
+| Confirmation to test-sink acceptance | 47 ms | 63 ms | 94 ms |
+| Worker dispatch to test-sink acceptance | 15 ms | 31 ms | 32 ms |
+
+The Windows monotonic clock made some short commit observations indistinguishable at its measured resolution. The initial run's worst confirmation-to-acceptance result was 110 ms. The final sampled pending and in-flight queue peaked at two and ended at zero. Payloads were 77 bytes and the v2 event database was 49,152 bytes. Sink-time process samples reached 51,908,608 resident bytes and 25 threads, including the collector, models and other fixture threads. The two cameras admitted 49 and 50 detector frames in the 10 s instrumented interval. The test consumed 231 positive or negative model results from camera 1 and 227 from camera 2, plus one intentionally failed result from camera 2. Both recorders stayed up, four primary and two contention-phase exports decoded strictly and authenticated historical ranges returned 206 while unauthenticated requests returned 401.
+
+**Failure and recovery evidence.** Focused tests killed disposable processes at the confirmation transaction boundary and during delivery, including after a separate local sink transaction accepted the key. Replaying after restart preserved the key and yielded one logical acceptance in that sink. Injected clocks verified the 100 and 200 ms retry delays, deadline overrun, the interrupted final attempt and a backward wall-clock jump. SQLite busy results before reservation and after sink acceptance preserved recoverable work. A controlled uncooperative sink allowed a second event transaction to commit, retained the worker slot, and made the one-second shutdown report unfinished work before the test released it. In a separate contended phase of the final live trial each recorder published another indexed export while the event database was write-locked. The existing collector retry and replay then completed in 127.3 ms. Both the event database and recording index passed integrity and foreign-key checks.
+
+**Focused Windows regression.** The pre-change 180-row indexing gate passed in 4.547 s and registered live footage in 172.26 ms during the unchanged 150 ms held probe. Before editing, confirmation, persistence, association and retrieval passed 11/11, 10/10, 8/8 and 11/11. After editing, individual `py -u -B -m unittest discover -s tests -p test_NAME.py -v` runs passed notification 12/12 in 3.404 s, confirmation 11/11 in 0.005 s, persistence 10/10 in 1.562 s, association 8/8 in 0.162 s, retrieval 11/11 in 1.168 s, recording catalog 13/13 in 3.950 s and historical HTTP 14/14 in 9.070 s. Verification used Windows build 26300, AMD Ryzen 5 7520U, Python 3.12.2 with SQLite 3.43.1, FFmpeg/FFprobe 9.1, MediaMTX 1.23.0, Chromium 159 and Node 24.
+
+**Full Windows regression.** Unittest discovery passed 389 of 436 tests in 435.633 s. The 47 declared skips were 42 opt-in cases and five platform or privilege cases covering Windows handle sharing, symlinks and a POSIX-only path. These platform cases are **NOT VERIFIED** here. The unchanged catalog query budget was 150 ms and the cooperative SQL interruption measured 156.0 ms with the original assertions. The default indexing gate also passed with 173.35 ms live registration during a 150 ms held probe.
+
+**Legacy loopbacks and static checks.** The separate confirmation and persistence loopback regressions passed 2/2 in 165.864 s. Python syntax, whitespace, credential-pattern and scope checks passed. The source verification confirmed the v1 SQL definition was byte-for-byte equivalent in the code, and production recorder and index files had no diff. The v1 compatibility test verified that an existing event database retained its original bytes. Cleanup found no matching disposable database fixtures, Chromium profiles, drivers, relay or media subprocesses. There were no failed final test runs.
+
+**Reproduction.** On Windows set `LAVN_TEST_BROWSER` to the local Chromium executable and put FFmpeg, FFprobe, MediaMTX and Node on PATH. Run the loopbacks separately from default discovery. Development logs are in the local temporary `lavn-notification` directory.
+
+```powershell
+py -B -m unittest discover -s tests -p test_live_recording_index.py -k test_large_archive_yields_to_live_notifications_and_uses_bounded_work -v
+py -u -B -m unittest discover -s tests -p test_event_notifications.py -v
+py -u -B -m unittest discover -s tests -v
+$env:LAVN_RUN_EVENT_CONFIRMATION = '1'
+$env:LAVN_RUN_EVENT_NOTIFICATIONS = '1'
+py -u -B -m unittest discover -s tests -p test_event_loopback.py -k notifications_dispatch -v
+Remove-Item Env:LAVN_RUN_EVENT_NOTIFICATIONS
+$env:LAVN_RUN_EVENT_PERSISTENCE = '1'
+py -u -B -m unittest discover -s tests -p test_event_loopback.py -k confirm_clear -k persist_and_replay -v
+Remove-Item Env:LAVN_RUN_EVENT_CONFIRMATION, Env:LAVN_RUN_EVENT_PERSISTENCE
+```
+
+| Criterion | Synthetic Windows evidence |
+| --- | --- |
+| NT-1 | **PASS.** SYS-6 and VT-7 map to the confirmation decision and the 30 s target. The experiment separately measured commit observation and trusted test-sink acceptance. |
+| NT-2 | **PASS.** The confirmation row and one stable-key outbox row commit together in the v2 store. Two-camera and replay tests verified cardinality. |
+| NT-3 | **PASS.** No extra logical row was created by isolated detections, malformed or conflicting transitions, rollback, duplicate confirmation, terminal transition or recovery. |
+| NT-4 | **PASS.** Process interruptions before and after commit, during dispatch and after sink acceptance preserved or rolled back work as appropriate. Shutdown left the interrupted attempt recoverable. |
+| NT-5 | **PASS.** Bounded batches, serial delivery, fixed payload limits, cooperative deadlines, retry and exhaustion states and stable retry keys passed focused tests. |
+| NT-6 | **PASS.** Both cameras received an open-event sink acceptance before their first finalized segment. The standalone outbox tests also ran without an archive or association or retrieval objects. |
+| NT-7 | **PASS.** All five healthy sink acceptances were within 94 ms of confirmation in the final run and within 110 ms in the initial run. This establishes the synthetic latency condition. |
+| NT-8 | **PASS.** The payload contains only a fixed kind and canonical key. Only local fixture code received it. No external transport or public notification interface was introduced. |
+| NT-9 | **PASS.** Both recorders and model hosts advanced, native exports decoded and historical authentication and range retrieval passed. |
+| NT-10 | **PASS.** Focused and full Windows regression, three opt-in loopback cases, SQLite integrity and foreign-key checks, syntax, scope, whitespace and cleanup passed with the declared skips. |
+
+**Files.** `experiments/event_persistence.py` adds the opt-in v2 schema and atomic registration. `experiments/event_notifications.py` contains the local worker and payload contract. `tests/test_event_notifications.py` exercises interruption and retry. `tests/test_event_loopback.py` adds the two-camera delivery experiment.
+
+**Overall verdict.** PASS for durable registration and local test-sink delivery in the tested Windows synthetic scope. The worker has no forced cancellation for an injected synchronous sink. The outbox retains rows indefinitely in a disposable store during this increment. Production capture UTC remains unknown, NET-2 stays 5 ± 1 fps, RM-7 stays PARTIAL PASS and production automatic retention deletion stays disabled. Production event playback architecture, Raspberry Pi deployment and formal verification remain open. The smallest next increment is a disposable local recipient harness that tests current camera grants, revocation on retry and receipt timestamps from the original confirmation decision.
 
 ### P3 Phase 3C Increment 9 authorized sequential event browser playback
 
