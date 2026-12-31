@@ -714,6 +714,7 @@ class EventAssociationLoopbackTests(unittest.TestCase):
         held = []
         held_render = []
         blocked_results = []
+        clip_trials = []
         started = monotonic()
 
         def wait_for_publications(_):
@@ -724,6 +725,12 @@ class EventAssociationLoopbackTests(unittest.TestCase):
         def hold(identity, context):
             with original(identity, context) as opened:
                 held.append(opened)
+                if os.environ.get("LAVN_RUN_EVENT_CLIP") == "1":
+                    clip_access = SimpleNamespace(open_recording=original, _authorize_read=access._authorize_read,
+                                                  _catalog=access._catalog)
+                    clip_trials.append(self.verify_logical_clip(render_selections, refs, clip_access, grant,
+                                                                wait_for_publications, readers, hosts, index,
+                                                                children, lock))
                 held_render.append(render_one(held_partial, held_partial.spans[0], wait_until_delivery=wait_for_publications))
                 blocked_results.append(consume_event_span(held_partial, held_partial.spans[0], consumer_access, grant,
                                                           wait_for_publications, **executables))
@@ -766,12 +773,78 @@ class EventAssociationLoopbackTests(unittest.TestCase):
                 "held_plan_seconds": held_seconds,
                 "indexed_during_held_plan": indexed, "admitted_during_held_plan": advanced,
                 "browser_playback": playback,
+                "logical_clip": clip_trials[0] if clip_trials else None,
                 "rendering": {"normal": rendered, "held": held_render, "denied": denied_render.status.value,
                               "closed_source_handles": len(render_handles)},
                 "consumption": {"spans": consumed_spans, "latency_ms": distribution(consumption_latencies),
                                 "digest_ms": distribution(digest_latencies), "boundaries_ms": distribution(boundary_latencies),
                                 "managed_opens_and_closes": len(managed_opens), "revoked": revoked.status.value,
                                 "stale": stale.status.value, "gap": partial.gaps[0].reason.value}}
+
+    def verify_logical_clip(self, selections, refs, access, grant, wait_for_publications, readers, hosts, index,
+                            children, lock):
+        import experiments.event_clips as clips
+
+        read, association, _ = next(row for row in selections if row[2].identity.camera_id == CAMERAS[0])
+        event_id = read.event.confirmation.event_id
+        event_grant = object()
+        executables = {"ffprobe": faults.FFPROBE, "ffmpeg": faults.FFMPEG}
+
+        def authorize(context, requested, action):
+            return AuthorizationDecision.ALLOW if (context, requested, action) == (
+                event_grant, event_id, "read_event_clip",
+            ) else AuthorizationDecision.DENY
+
+        def recorders():
+            with lock:
+                return {camera: group[-1].pid for camera, group in children.items()}
+
+        pids = recorders()
+        indexed = {cam: len(self.archived(index, cam)) for cam in CAMERAS}
+        admitted = {cam: readers[cam].slot.snapshot()[3]["admitted"] for cam in CAMERAS}
+        completed = {cam: hosts[cam].telemetry()[0]["completed"] for cam in CAMERAS}
+        process = detector.psutil.Process(os.getpid())
+        rss_before = process.memory_info().rss
+        started = perf_counter_ns()
+        clip = clips.plan_clip(event_id, read, association, refs, access._catalog, access, grant, authorize, event_grant)
+        plan_ms = (perf_counter_ns() - started) / 1e6
+        rss_after = process.memory_info().rss
+        self.assertEqual(clip.status, clips.ClipStatus.PARTIAL, clip)
+        self.assertEqual(clip.request.duration_us, 120_000_000)
+        self.assertEqual(clip.request.anchor.sequence, 500)
+        self.assertTrue(any(gap.reason is clips.MissingPosition.FUTURE for gap in clip.gaps))
+        adjacent = next((left, right) for left, right in zip(clip.units, clip.units[1:])
+                        if left.span.identity != right.span.identity and left.span.last_sequence + 1 == right.span.first_sequence)
+        resolved_times, digest_sizes, evidence = [], [], []
+        left_record, right_record = (next(record for record in refs.recordings if record.identity == unit.span.identity)
+                                     for unit in adjacent)
+        self.assertEqual((adjacent[0].span.last_sequence, adjacent[1].span.first_sequence),
+                         (left_record.frames[-1].source.sequence, right_record.frames[0].source.sequence))
+        for number, unit in enumerate(adjacent):
+            started = perf_counter_ns()
+            resolved = clips.resolve_clip_unit(event_id, clip, unit, access, grant, authorize, event_grant, **executables)
+            resolved_times.append(round((perf_counter_ns() - started) / 1e6, 3))
+            self.assertEqual(resolved.status, clips.UnitStatus.READY, resolved)
+            digest_sizes.append(resolved.digest_bytes)
+
+            def sink(item):
+                if number == 1:
+                    wait_for_publications(item)
+                evidence.append([item.first.source.sequence, item.last.source.sequence])
+
+            result = clips.consume_clip_unit(event_id, resolved, access, grant, authorize, event_grant, sink, **executables)
+            self.assertEqual(result.status, ConsumptionStatus.CONSUMED, result)
+        self.assertEqual(recorders(), pids)
+        self.assertTrue(all(group[-1].poll() is None for group in children.values()))
+        fresh = {cam: readers[cam].slot.snapshot()[3]["admitted"] - admitted[cam] for cam in CAMERAS}
+        inference = {cam: hosts[cam].telemetry()[0]["completed"] - completed[cam] for cam in CAMERAS}
+        publications = {cam: len(self.archived(index, cam)) - indexed[cam] for cam in CAMERAS}
+        self.assertTrue(all(value > 0 for group in (fresh, inference, publications) for value in group.values()))
+        return {"requested_us": clip.request.duration_us, "verified_us": clip.verified_us,
+                "units": len(clip.units), "gaps": len(clip.gaps), "lookups": clip.catalog_lookups,
+                "plan_ms": round(plan_ms, 3), "plan_parent_rss_before": rss_before, "plan_parent_rss_after": rss_after,
+                "unit_resolution_ms": resolved_times, "unit_digest_bytes_per_open": digest_sizes,
+                "consumed_units": evidence, "admissions": fresh, "inference": inference, "indexed": publications}
 
     def verify_browser_playback(self, selections, refs, access, grant, index, readers, hosts, children, lock):
         import event_browser_fixture as browser

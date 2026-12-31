@@ -453,8 +453,12 @@ def plan_event_retrieval(event_read, association, references, access, context, *
     status = PlanStatus.SUPPORTED if verified and not gaps else PlanStatus.PARTIAL if verified else PlanStatus.UNRESOLVED
     if not verified and any(gap.reason is GapReason.RESOURCE_LIMIT for gap in gaps):
         status = PlanStatus.RESOURCE_LIMIT
-    plan = RetrievalPlan(status, window, tuple(locations), tuple(verified), tuple(gaps))
-    if verified:
+    return _issue_plan(RetrievalPlan(status, window, tuple(locations), tuple(verified), tuple(gaps)), proofs, clock_ns)
+
+
+def _issue_plan(plan, proofs, clock_ns):
+    """Seal newly verified span proofs. This never updates an issued handoff."""
+    if proofs and plan._handoff is None:
         completed = _read_clock(clock_ns)
         if completed is not None and completed <= 2**63 - 1 - PLAN_VALIDITY_NS:
             handoff = _PlanHandoff(ref(plan), getpid(), completed, completed + PLAN_VALIDITY_NS, clock_ns,
