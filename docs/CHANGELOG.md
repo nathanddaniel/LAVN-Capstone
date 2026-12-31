@@ -9,6 +9,13 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-31 — Verify read-only event-to-recording association
+
+- **Files.** Added `experiments/event_association.py`, `tests/test_event_association.py` and `tests/test_association_media.py`. Extended `experiments/event_persistence.py` with a validated read-only event query and updated the handoff. Association uses existing canonical recording identities and bounded immutable reference evidence from the synthetic detector and finalized media.
+- **Evidence.** Independent packet and decoded-marker inspection verified nine exact anchors across three committed events, including adjacent A segments and distinct B sessions across a reconnect. Six deliberate first-anchor faults stayed unresolved. Both cameras advanced inference and publication. Five finalized MP4s decoded strictly, authorized historical ranges returned 206 and unauthenticated requests returned 401. Database snapshots matched before and after association, and both databases passed integrity and foreign-key checks.
+- **Verification.** The pre-change index gate passed in 4.046 s, deterministic association passed 8/8, and the separate generated-media and live opt-in passed 2/2 in 105.774 s. The initial default run hit an existing 150 ms catalog deadline. Unchanged reruns passed 13/13 catalog tests in 4.024 s and 314/359 default tests in 300.232 s with 45 declared skips. Syntax, whitespace, read-only scope and fixture cleanup checks passed. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3c-increment-3-read-only-event-to-recording-association) records commands, measurements and EA-1 through EA-10.
+- **Traceability and follow-up.** Increment 3 passes synthetic Windows feasibility for discrete evidence positions toward CLP-1 / VT-5. Verify gap-aware authorized retrieval planning with disposable fixtures. Production capture UTC remains unknown. NET-2 remains 5 ± 1 fps, RM-7 remains PARTIAL PASS and automatic production retention deletion stays disabled. Raspberry Pi and formal clip, detection, storage, notification and security verification remain open.
+
 ### 2026-12-30 — Persist event transitions and recover terminated collector runs
 
 - **Files.** Added `experiments/event_persistence.py` and `tests/test_event_persistence.py`. Extended `tests/test_event_loopback.py` and updated the development handoff. The separate SQLite v1 store uses stable transition IDs, bounded delivery, and explicit ownership and recovery by collector-run identity.

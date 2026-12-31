@@ -1,6 +1,6 @@
 """Disposable SQLite storage for committed experimental event transitions."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from fractions import Fraction
@@ -90,6 +90,22 @@ class StoredEvent:
         return self.recovered_utc_ns is not None
 
 
+class EventReadStatus(Enum):
+    OPEN = "open"
+    CLOSED = "closed"
+    RECOVERED = "recovered"
+    MISSING = "missing"
+    UNAVAILABLE = "unavailable"
+    INCOMPATIBLE = "incompatible"
+    INVALID = "invalid"
+
+
+@dataclass(frozen=True)
+class EventRead:
+    status: EventReadStatus
+    event: StoredEvent | None = None
+
+
 def _identity(value):
     return type(value) is str and len(value) == 32 and _IDENTITY.fullmatch(value) is not None
 
@@ -161,6 +177,80 @@ def _storage_outcome(error):
     return StoreOutcome.BUSY if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else StoreOutcome.UNAVAILABLE
 
 
+def _verify_schema(db):
+    identity = tuple(db.execute(f"PRAGMA {key}").fetchone()[0] for key in ("application_id", "user_version"))
+    if identity != (APPLICATION_ID, SCHEMA_VERSION):
+        raise EventSchemaError("unsupported event store identity or version")
+    rows = db.execute("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL LIMIT ?", (len(_SCHEMA) + 1,))
+    if dict(rows) != _SCHEMA:
+        raise EventSchemaError("incompatible event store schema")
+
+
+def _decode_row(event_id, row):
+    body = json.loads(row["confirmation"])
+    rule = body["rule"]
+    rule["kind"] = FindingKind(rule["kind"])
+    confirmed = _decode_evidence(body["confirmation"])
+    transition = EventTransition(event_id, SourceContext(**body["context"]), EventRule(**rule),
+                                 _decode_evidence(body["first"]), confirmed, body["confirmed_ns"], confirmed)
+    terminal = None
+    if row["terminal"] is not None:
+        end = json.loads(row["terminal"])
+        terminal = replace(transition, last_qualifying=_decode_evidence(end["last"]),
+                           closed_ns=end["closed_ns"], reason=ClosureReason(end["reason"]))
+    return StoredEvent(row["run_id"], row["confirmation_id"], transition, row["terminal_id"],
+                       terminal, row["recovered_utc_ns"])
+
+
+def read_committed_event(path, event_id):
+    """Read an exact committed event at a trusted local path. Never create or recover a database."""
+    if not _identity(event_id):
+        return EventRead(EventReadStatus.INVALID)
+    try:
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_S, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only = ON")
+            db.execute("BEGIN")
+            _verify_schema(db)
+            row = db.execute("""
+                SELECT e.run_id, e.camera, e.confirmation_id, e.terminal_id, e.recovered_utc_ns, r.state,
+                       CASE WHEN length(CAST(e.confirmation AS BLOB)) <= 4096 THEN e.confirmation END AS confirmation,
+                       CASE WHEN length(CAST(e.terminal AS BLOB)) <= 1024 THEN e.terminal END AS terminal,
+                       e.terminal IS NOT NULL AS has_terminal
+                FROM events e LEFT JOIN collector_runs r ON r.run_id=e.run_id WHERE e.event_id=?
+                """, (event_id,)).fetchone()
+        if row is None:
+            return EventRead(EventReadStatus.MISSING)
+        item = _decode_row(event_id, row)
+        if (not _identity(item.run_id) or item.confirmation_id != event_id + ":confirmed"
+                or row["camera"] != item.confirmation.context.camera
+                or row["state"] not in ("active", "recovering", "retired")
+                or _encode(item.confirmation) != (row["confirmation"], None)
+                or row["has_terminal"] != int(item.terminal is not None)
+                or item.terminal_id != (event_id + ":terminal" if item.interrupted or item.terminal else None)):
+            raise ValueError("incompatible committed event provenance")
+        if item.interrupted:
+            if item.terminal is not None or row["state"] == "active" or not _integer(item.recovered_utc_ns):
+                raise ValueError("invalid recovered event")
+            return EventRead(EventReadStatus.RECOVERED, item)
+        if item.terminal is not None:
+            if _encode(item.terminal) != (row["confirmation"], row["terminal"]):
+                raise ValueError("incompatible terminal event")
+            return EventRead(EventReadStatus.CLOSED, item)
+        if row["state"] == "retired":
+            raise ValueError("retired run has an open event")
+        return EventRead(EventReadStatus.OPEN, item)
+    except (EventSchemaError, TypeError, ValueError, KeyError, OverflowError, RecursionError):
+        return EventRead(EventReadStatus.INCOMPATIBLE)
+    except sqlite3.Error as error:
+        if getattr(error, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_SCHEMA):
+            return EventRead(EventReadStatus.INCOMPATIBLE)
+        return EventRead(EventReadStatus.UNAVAILABLE)
+    except OSError:
+        return EventRead(EventReadStatus.UNAVAILABLE)
+
+
 class EventStore:
     """One connection per caller/thread, opened only at a trusted disposable path."""
 
@@ -180,9 +270,9 @@ class EventStore:
                             self._db.execute(ddl)
                         self._db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
                         self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-                    self._verify_schema()
+                    _verify_schema(self._db)
             else:
-                self._verify_schema()
+                _verify_schema(self._db)
         except BaseException:
             self.close()
             raise
@@ -202,13 +292,6 @@ class EventStore:
     def _empty(self):
         return (self._schema_identity() == (0, 0)
                 and self._db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is None)
-
-    def _verify_schema(self):
-        if self._schema_identity() != (APPLICATION_ID, SCHEMA_VERSION):
-            raise EventSchemaError("unsupported event store identity or version")
-        rows = self._db.execute("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL LIMIT ?", (len(_SCHEMA) + 1,))
-        if dict(rows) != _SCHEMA:
-            raise EventSchemaError("incompatible event store schema")
 
     @contextmanager
     def _transaction(self):
@@ -298,21 +381,7 @@ class EventStore:
         if not _identity(event_id):
             raise ValueError("invalid event identity")
         row = self._row(event_id)
-        if row is None:
-            return None
-        body = json.loads(row["confirmation"])
-        rule = body["rule"]
-        rule["kind"] = FindingKind(rule["kind"])
-        confirmed = _decode_evidence(body["confirmation"])
-        transition = EventTransition(event_id, SourceContext(**body["context"]), EventRule(**rule),
-                                     _decode_evidence(body["first"]), confirmed, body["confirmed_ns"], confirmed)
-        terminal = None
-        if row["terminal"] is not None:
-            closing = json.loads(row["terminal"])
-            terminal = replace(transition, last_qualifying=_decode_evidence(closing["last"]),
-                               closed_ns=closing["closed_ns"], reason=ClosureReason(closing["reason"]))
-        return StoredEvent(row["run_id"], row["confirmation_id"], transition, row["terminal_id"],
-                           terminal, row["recovered_utc_ns"])
+        return None if row is None else _decode_row(event_id, row)
 
 
 class EventDelivery:

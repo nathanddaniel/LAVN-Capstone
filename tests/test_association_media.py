@@ -1,0 +1,496 @@
+"""Bounded marked-media oracle for disposable event association experiments."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+from dataclasses import replace
+from fractions import Fraction
+import json
+import os
+from pathlib import Path
+import re
+from secrets import token_urlsafe
+import sqlite3
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Event, Lock, Thread
+from time import monotonic, perf_counter_ns, sleep
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+import test_capture_timing as timing
+import test_detector_input as detector
+import test_recording_faults as faults
+import test_recording_http as historical
+from test_yolox_adapter import distribution
+from camera_config import Camera
+from experiments.detector_input import DetectorProfile, DetectorReader, InputState, LatestFrame
+from experiments.event_association import (
+    MAX_DETECTOR_REFERENCES, MAX_FRAMES_PER_SEGMENT, MAX_SEGMENTS, AssociationStatus, Coverage,
+    DetectorReference, Presentation, RecordedFrame, RecordingReference, References, SourceFrame,
+    SourceScope, associate_event,
+)
+from experiments.event_confirmation import ClosureReason, EventConfirmation, EventRule, SourceContext
+from experiments.event_persistence import EventDelivery, EventStore, StoreOutcome, read_committed_event
+from experiments.model_adapter import Finding, FindingKind, ModelSpec, TrustedRegistry
+import ingest_cameras as ingest
+from live_recording_index import LiveRecordingIndex
+import recording
+from recording_catalog import PageRequest, RecordingCatalog
+from recording_http import DevelopmentGrant
+from recording_index import RecordingIndex
+
+
+CAMERAS = detector.CAMERAS
+WIDTH, HEIGHT, BAND = 320, 180, 4
+STRIPE = WIDTH * BAND * 7
+_SHOW_FRAME = re.compile(rb"\bn:\s*(\d+)\s+pts:\s*(-?\d+)")
+_SHOW_BASE = re.compile(rb"config in time_base: (\d+/\d+)")
+
+
+def decode_source(data):
+    words = []
+    cell = WIDTH // 64
+    for band in range(7):
+        row = (band * BAND + BAND // 2) * WIDTH
+        value = 0
+        for bit in range(24):
+            start = row + (bit * 2 + 4) * cell + cell // 2
+            a, b = data[start], data[start + cell]
+            if min(a, b) > 65 or max(a, b) < 190:
+                raise ValueError("corrupt scoped source marker")
+            value |= (a > b) << bit
+        words.append(value)
+    run = sum(word << (24 * i) for i, word in enumerate(words[:6]))
+    camera = words[6] >> 20
+    if run >= 2**128 or not 1 <= camera <= len(CAMERAS):
+        raise ValueError("malformed scoped source marker")
+    return SourceFrame(SourceScope(f"{run:032x}", CAMERAS[camera - 1], (words[6] >> 16) & 15),
+                       words[6] & 65535)
+
+
+def write_source(pipe, profile, scope, stop, references, *, count, paced):
+    width, height = profile.width, profile.height
+    band_height = height * BAND // HEIGHT
+    run = int(scope.fixture_run, 16)
+    header = b"".join(bytes(detector.draw_marker(width, (run >> (24 * i)) & 0xffffff)) * band_height
+                      for i in range(6))
+    code = (CAMERAS.index(scope.camera) + 1) << 20 | scope.publisher_generation << 16
+    tail = bytes([110]) * (width * (height - 7 * band_height)) + bytes([128]) * (width * height // 2)
+    start = monotonic()
+    with pipe:
+        for number in range(count):
+            if stop.is_set() or (paced and stop.wait(max(0, start + number / profile.rate - monotonic()))):
+                return
+            references.append(number)
+            stripe = bytes(detector.draw_marker(width, code | number)) * band_height
+            pipe.write(header + stripe + tail)
+
+
+def inspect(path, *, deadline):
+    """Join raw decoded markers to showinfo PTS and a complete FFprobe packet ledger."""
+    def run(args, limit):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("association inspection budget exceeded")
+        return subprocess.run(args, capture_output=True, check=True, timeout=min(remaining, limit))
+
+    maximum = MAX_FRAMES_PER_SEGMENT + 1
+    probe = run([faults.FFPROBE, "-v", "error", "-select_streams", "v:0", "-read_intervals", f"%+#{maximum}",
+                 "-show_entries", "stream=time_base,start_pts:packet=pts,dts,duration", "-of", "json", str(path)], 12)
+    data = json.loads(probe.stdout)
+    stream, = data["streams"]
+    time_base = Fraction(stream["time_base"])
+    packets = [(int(row["pts"]), int(row["dts"]), int(row["duration"])) for row in data["packets"]]
+    if not 0 < len(packets) < maximum or any(a[1] >= b[1] for a, b in zip(packets, packets[1:])):
+        raise ValueError("missing or ambiguous packet evidence")
+    by_pts = sorted(packets)
+    origin = by_pts[0][0] if int(stream["start_pts"]) == by_pts[0][0] else None
+    rendered = run([faults.FFMPEG, "-nostdin", "-hide_banner", "-v", "info", "-xerror", "-copyts",
+                    "-threads", "2", "-i", str(path), "-map", "0:v:0", "-an", "-filter_threads", "1",
+                    "-vf", f"scale={WIDTH}:{HEIGHT}:flags=area,format=gray,crop={WIDTH}:{BAND * 7}:0:0,showinfo",
+                    "-fps_mode", "passthrough", "-threads", "1", "-frames:v", str(maximum),
+                    "-f", "rawvideo", "pipe:1"], 18)
+    decoded_bases = _SHOW_BASE.findall(rendered.stderr)
+    rows = _SHOW_FRAME.findall(rendered.stderr)
+    if len(decoded_bases) != 1 or len(rows) != len(packets) or len(rendered.stdout) != len(rows) * STRIPE:
+        raise ValueError("incomplete decoded presentation evidence")
+    decoded_base = Fraction(decoded_bases[0].decode())
+    frames = []
+    for number, ((index, pts), packet) in enumerate(zip(rows, by_pts)):
+        packet_pts, _, duration = packet
+        position = packet_pts * time_base
+        if (number != int(index) or int(pts) * decoded_base != position or duration <= 0
+                or (number and position <= by_pts[number - 1][0] * time_base)):
+            raise ValueError("decoded frame does not pair uniquely with packet PTS")
+        frame = decode_source(rendered.stdout[number * STRIPE:(number + 1) * STRIPE])
+        frames.append(RecordedFrame(frame, Presentation(packet_pts, time_base, origin)))
+    if len({frame.source for frame in frames}) != len(frames):
+        raise ValueError("duplicate decoded source markers")
+    return tuple(frames)
+
+
+@unittest.skipUnless(faults.FFMPEG and faults.FFPROBE, "requires local FFmpeg and FFprobe for generated media")
+class GeneratedAssociationMediaTests(unittest.TestCase):
+    def test_reordered_packets_and_nonzero_presentation_origin(self):
+        scope = SourceScope("1234567890abcdef1122334455667788", CAMERAS[0], 3)
+        with TemporaryDirectory(prefix="lavn-association-media-") as root:
+            path = Path(root) / "reordered.mp4"
+            profile = timing.Profile(1, width=WIDTH, height=HEIGHT, b_frames=2, origin_s=4)
+            refs = []
+            with subprocess.Popen([faults.FFMPEG, "-nostats", "-v", "error", *profile.encoder_args(),
+                                   "-video_track_timescale", "90000", str(path)], stdin=subprocess.PIPE,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+                write_source(child.stdin, profile, scope, Event(), refs, count=30, paced=False)
+                self.assertEqual(child.wait(timeout=12), 0)
+            frames = inspect(path, deadline=monotonic() + 20)
+            self.assertEqual([frame.source for frame in frames], [SourceFrame(scope, n) for n in refs])
+            self.assertEqual(frames[0].presentation.origin_pts, 360000)
+            self.assertEqual(frames[-1].presentation.pts, 490500)
+            rows = subprocess.run([faults.FFPROBE, "-v", "error", "-select_streams", "v:0",
+                                   "-show_entries", "packet=pts", "-of", "csv=p=0", str(path)],
+                                  capture_output=True, check=True, timeout=8).stdout.splitlines()
+            ordered = list(map(int, rows))
+            self.assertNotEqual(ordered, sorted(ordered))
+
+
+@unittest.skipUnless(os.environ.get("LAVN_RUN_EVENT_ASSOCIATION") == "1" and faults.FFMPEG and faults.FFPROBE
+                     and faults.MEDIAMTX and detector.psutil, "enable LAVN_RUN_EVENT_ASSOCIATION with local media tools")
+class EventAssociationLoopbackTests(unittest.TestCase):
+    setUp = detector.DetectorInputLiveTests.setUp
+    wait = detector.DetectorInputLiveTests.wait
+    listener_ready = detector.DetectorInputLiveTests.listener_ready
+    url = detector.DetectorInputLiveTests.url
+    archived = detector.DetectorInputLiveTests.archived
+    verify_export = detector.DetectorInputLiveTests.verify_export
+
+    def test_scoped_events_resolve_across_segment_boundary_and_reconnect(self):
+        first, second = CAMERAS
+        run_id = uuid4().hex
+        rule = EventRule(FindingKind.OBJECT, "person")
+
+        class Scripted:
+            spec = ModelSpec("association-fixture", "1", "Source marker fixture", DetectorProfile(),
+                             frozenset({FindingKind.OBJECT}))
+
+            @staticmethod
+            def validate_config(config):
+                return {}
+
+            def initialize(self, config, cancel):
+                pass
+
+            def reset(self, generation):
+                pass
+
+            def process(self, frame, cancel):
+                source = decode_source(frame.data)
+                start, stop = (500, 770) if frame.camera == first else (80, 160)
+                return (Finding(FindingKind.OBJECT, "person", .9),) if start <= source.sequence <= stop else ()
+
+            def close(self):
+                pass
+
+        registry = TrustedRegistry((Scripted,), default=Scripted.spec.identifier)
+        slots = {camera: LatestFrame(camera, Scripted.spec.profile) for camera in CAMERAS}
+        hosts = {camera: registry.host(slot) for camera, slot in slots.items()}
+        publishers, scopes, emitted, contexts, readers = {}, {}, {}, {}, {}
+        bridges, events = [], []
+        stopped_readers = Event()
+        lock = Lock()
+        children = {camera: [] for camera in CAMERAS}
+        archive = self.root / "recordings"
+        archive.mkdir()
+        event_path = self.root / "events.sqlite3"
+        engine = EventConfirmation()
+        popen = subprocess.Popen
+
+        def launch(camera, generation, cleanup):
+            scope = SourceScope(run_id, camera, generation)
+            scopes[camera] = scope
+            references = emitted[scope] = []
+            profile = timing.Profile(1, width=1920, height=1080)
+            process = popen([faults.FFMPEG, "-nostats", "-v", "error", *profile.encoder_args(),
+                             "-f", "rtsp", "-rtsp_transport", "tcp", self.url("publisher", camera)],
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stop = Event()
+
+            def write():
+                try:
+                    write_source(process.stdin, profile, scope, stop, references, count=2800, paced=True)
+                except (BrokenPipeError, OSError):
+                    pass
+
+            worker = Thread(target=write, daemon=True)
+            worker.start()
+            publisher = detector.Publisher(process, worker, stop, Event(), generation, references)
+            publishers[camera] = publisher
+            cleanup.callback(publisher.close)
+
+        def context(camera, generation):
+            return SourceContext(camera, Scripted.spec.identifier, Scripted.spec.version,
+                                 hosts[camera].activation_id, generation)
+
+        def verify(frame):
+            source = decode_source(frame.data)
+            return source.scope == scopes[frame.camera] and source.sequence < len(emitted[source.scope])
+
+        def admitted(frame):
+            source = decode_source(frame.data)
+            reference = DetectorReference(run_id, context(frame.camera, frame.generation), frame.sequence,
+                                          frame.observed_ns, source, "detector-admission")
+            with lock:
+                if len(bridges) < MAX_DETECTOR_REFERENCES:
+                    bridges.append(reference)
+                else:
+                    stopped_readers.set()
+
+        def track(command, *args, **kwargs):
+            process = popen(command, *args, **kwargs)
+            if "-progress" in command:
+                with lock:
+                    children[kwargs["cwd"].parents[1].name].append(process)
+            return process
+
+        def collect():
+            self.assertFalse(stopped_readers.is_set())
+            for camera, slot in slots.items():
+                state, generation, _, _ = slot.snapshot()
+                if state is not InputState.CURRENT:
+                    continue
+                current = context(camera, generation)
+                if contexts.get(camera) != current:
+                    batch = engine.register(current, rule)
+                    self.assertEqual(batch, ())  # The scripted event clears before reconnect.
+                    delivery.deliver(batch)
+                    contexts[camera] = current
+                result = hosts[camera].take_result()
+                if result is not None:
+                    self.assertIsNone(result.source_pts)
+                    self.assertIsNone(result.source_time_base)
+                    batch = engine.observe(result)
+                    delivery.deliver(batch)
+                    events.extend(batch)
+            batch = engine.tick()
+            delivery.deliver(batch)
+            events.extend(batch)
+
+        def await_collect(predicate, label, timeout):
+            def advance():
+                collect()
+                return predicate()
+            return self.wait(advance, label, timeout)
+
+        def closed(camera):
+            return [item for item in events if item.context.camera == camera and item.reason is not None]
+
+        store = recording.RecordingStore(recording.RecordingConfig(archive, 256_000_000, 1),
+                                         faults.FFPROBE, on_publish=lambda item: indexer.notify(item))
+        index = RecordingIndex(archive, camera_ids=CAMERAS, ffprobe=faults.FFPROBE)
+        indexer = LiveRecordingIndex(store, CAMERAS)
+        with ExitStack() as cleanup:
+            database = cleanup.enter_context(EventStore(event_path))
+            self.assertIs(database.claim(run_id), StoreOutcome.APPLIED)
+            delivery = EventDelivery(database, run_id)
+            indexer.start()
+            cleanup.callback(indexer.shutdown)
+            for camera in CAMERAS:
+                launch(camera, 1, cleanup)
+            self.wait(lambda: all(len(source.references) >= 15 for source in publishers.values()), "marked publishers")
+            stop = Event()
+            with patch.object(subprocess, "Popen", track), ThreadPoolExecutor(2) as pool:
+                jobs = []
+                try:
+                    for camera in CAMERAS:
+                        jobs.append(pool.submit(ingest.supervise_camera, faults.FFMPEG,
+                                                Camera(camera, self.url("recorder", camera)), stop, store=store))
+                        reader = DetectorReader(faults.FFMPEG, self.url(camera, camera), slots[camera],
+                                                verify=verify, on_admit=admitted)
+                        readers[camera] = reader
+                        reader.start()
+                        cleanup.callback(reader.close)
+                        hosts[camera].start()
+                        cleanup.callback(hosts[camera].close)
+                    await_collect(lambda: closed(first) and closed(second), "first two closed events", 65)
+                    generations = {camera: contexts[camera].reader_generation for camera in CAMERAS}
+                    publishers[second].close(abrupt=True)
+                    self.wait(lambda: slots[second].snapshot()[0] is not InputState.CURRENT, "old publisher invalidation")
+                    launch(second, 2, cleanup)
+                    await_collect(lambda: len(closed(second)) == 2, "closed event from reconnected publisher", 28)
+                    self.assertEqual(contexts[first].reader_generation, generations[first])
+                    self.assertGreater(contexts[second].reader_generation, generations[second])
+                    await_collect(lambda: all(len(self.archived(index, camera)) >= 2 for camera in CAMERAS)
+                                  and len({r.segment_id.session_id for r in self.archived(index, second)}) >= 2,
+                                  "finalized cross-boundary and recovered-session recordings", 45)
+                    self.assertEqual([len(closed(camera)) for camera in CAMERAS], [1, 2])
+                    self.assertTrue(all(item.reason is ClosureReason.CLEARED for camera in CAMERAS for item in closed(camera)))
+                    self.assertEqual(len(events), 6)
+                    self.verify_associations(archive, event_path, run_id, events, bridges, emitted, index,
+                                             readers, hosts, children, lock)
+                finally:
+                    stop.set()
+                for job in jobs:
+                    job.result(timeout=15)
+        self.assertTrue(all(reader.snapshot()[0] is None for reader in readers.values()))
+        self.assertTrue(all(child.poll() is not None for group in children.values() for child in group))
+        self.assertTrue(all(source.process.poll() is not None for source in publishers.values()))
+
+    def verify_associations(self, archive, event_path, run_id, events, bridges, emitted, index,
+                            readers, hosts, children, lock):
+        catalog = RecordingCatalog(archive, camera_ids=CAMERAS)
+        records = []
+        for camera in CAMERAS:
+            page = catalog.list_recordings(camera, page=PageRequest(limit=MAX_SEGMENTS))
+            self.assertIsNone(page.next_cursor)
+            records.extend(item.identity for item in page.items)
+        self.assertLessEqual(len(records), MAX_SEGMENTS)
+        reader_before = {camera: readers[camera].slot.snapshot()[3]["admitted"] for camera in CAMERAS}
+        completed_before = {camera: host.telemetry()[0]["completed"] for camera, host in hosts.items()}
+        meter = detector.Resources()
+        def sample():
+            with lock:
+                recorder_pids = [group[-1].pid for group in children.values()]
+            meter.sample({"python_fixture": [os.getpid()], "recorders": recorder_pids,
+                          "detectors": [reader.snapshot()[0] for reader in readers.values()]})
+
+        start = monotonic()
+        sample()
+        oracle = {}
+        recordings = []
+        covered = {}
+        inspections_ns = []
+        for identity in records:
+            path = (archive / identity.relative_path).resolve()
+            self.assertTrue(path.is_relative_to(archive.resolve()))
+            started = perf_counter_ns()
+            frames = inspect(path, deadline=start + 55)
+            inspections_ns.append(perf_counter_ns() - started)
+            recordings.append(RecordingReference(identity, frames, f"fixture-decode-{len(recordings)}"))
+            for frame in frames:
+                self.assertEqual(frame.source.scope.camera, identity.camera_id)
+                self.assertIn(frame.source.scope, emitted)
+                self.assertLess(frame.source.sequence, len(emitted[frame.source.scope]))
+                self.assertNotIn(frame.source, oracle)
+                oracle[frame.source] = identity, frame.presentation
+                covered.setdefault(frame.source.scope, []).append(frame.source.sequence)
+            sample()
+        inspection_seconds = monotonic() - start
+        inspection_resources = meter.report(inspection_seconds)
+        admissions_during_inspection = {
+            camera: readers[camera].slot.snapshot()[3]["admitted"] - reader_before[camera] for camera in CAMERAS
+        }
+        coverage = []
+        for scope, numbers in covered.items():
+            numbers.sort()
+            # All inspected finalized prefixes are unique, and the producer never repeats a source marker.
+            # Certify only the contiguous subranges actually covered by those prefixes.
+            first = prior = numbers[0]
+            for number in numbers[1:]:
+                if number != prior + 1:
+                    coverage.append(Coverage(scope, first, prior))
+                    first = number
+                prior = number
+            coverage.append(Coverage(scope, first, prior))
+        with lock:
+            refs = References(tuple(bridges), tuple(recordings), tuple(coverage))
+        self.assertTrue(refs._bounded())
+
+        def snapshot(path, table, columns, limit):
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                return db.execute(f"SELECT {columns} FROM {table} ORDER BY 1,2,3 LIMIT ?", (limit,)).fetchall()
+
+        event_bytes = event_path.read_bytes()
+        catalog_before = snapshot(index.database_path, "recordings", "*", MAX_SEGMENTS + 1)
+        rows = []
+        latencies = []
+        for event in (item for item in events if item.reason is not None):
+            started = perf_counter_ns()
+            read = read_committed_event(event_path, event.event_id)
+            association = associate_event(read, refs, catalog)
+            latencies.append(perf_counter_ns() - started)
+            self.assertEqual(read.event.run_id, run_id)
+            self.assertEqual(association.event_status.value, "closed")
+            self.assertEqual(len(association.anchors), 3)
+            for item in association.anchors:
+                self.assertEqual(item.status, AssociationStatus.POSITION_VERIFIED)
+                independent, pts = oracle[item.detector.source]
+                self.assertEqual(item.segment, independent)
+                self.assertEqual(item.presentation, pts)
+                self.assertEqual(Fraction(item.segment_offset_us, 1_000_000) + pts.origin_pts * pts.time_base,
+                                 pts.pts * pts.time_base)
+                self.assertIsNone(item.session_offset_us)
+                self.assertIsNone(item.evidence.source_pts)
+                self.assertTrue(item.segment.camera_id == event.context.camera == item.detector.source.scope.camera)
+            a, b, c = association.anchors
+            self.assertEqual(a.segment, b.segment)
+            if event.context.camera == CAMERAS[0]:
+                self.assertEqual(a.segment.session_id, c.segment.session_id)
+                self.assertEqual(c.segment.segment_seq, a.segment.segment_seq + 1)
+            else:
+                self.assertEqual(a.segment, c.segment)
+            rows.append((event, association))
+        self.assertEqual(len(rows), 3)
+        second_rows = [result for event, result in rows if event.context.camera == CAMERAS[1]]
+        old, new = [item.anchors[0] for item in second_rows]
+        self.assertEqual((old.detector.source.scope.publisher_generation, new.detector.source.scope.publisher_generation), (1, 2))
+        self.assertNotEqual(old.segment.session_id, new.segment.session_id)
+        self.assertLess(old.context.reader_generation, new.context.reader_generation)
+
+        read = read_committed_event(event_path, old.event_id)
+        without = tuple(item for item in refs.detector if item != old.detector)
+        cases = (
+            (replace(refs, detector=without), AssociationStatus.MISSING_BRIDGE),
+            (replace(refs, detector=without + (replace(old.detector, context=new.context),)),
+             AssociationStatus.WRONG_CONTEXT),
+            (replace(refs, detector=without + (replace(old.detector, context=replace(old.context, camera=CAMERAS[0])),)),
+             AssociationStatus.WRONG_CAMERA),
+            (replace(refs, detector=refs.detector + (old.detector,)), AssociationStatus.AMBIGUOUS_SOURCE),
+            (replace(refs, recordings=refs.recordings + (RecordingReference(
+                new.segment, (RecordedFrame(old.detector.source, None),), "ambiguous"),)),
+             AssociationStatus.MULTIPLE_SEGMENTS),
+            (replace(refs, coverage=()), AssociationStatus.INSUFFICIENT_COVERAGE),
+        )
+        for supplied, expected in cases:
+            unresolved = associate_event(read, supplied, catalog).anchors[0]
+            self.assertEqual(unresolved.status, expected)
+            self.assertIsNone(unresolved.segment_offset_us)
+        self.assertEqual(event_path.read_bytes(), event_bytes)
+        self.assertEqual(snapshot(index.database_path, "recordings", "*", MAX_SEGMENTS + 1), catalog_before)
+        for path in (index.database_path, event_path):
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        for camera in CAMERAS:
+            self.assertGreater(readers[camera].slot.snapshot()[3]["admitted"], reader_before[camera])
+            self.assertGreater(hosts[camera].telemetry()[0]["completed"], completed_before[camera])
+        self.assertEqual(len(children[CAMERAS[0]]), 1)
+        self.assertTrue(all(group[-1].poll() is None for group in children.values()))
+        token = token_urlsafe(24)
+        with historical.running_server(catalog, DevelopmentGrant(frozenset(CAMERAS)), token) as server:
+            headers = historical.sign_in(server, token) | {"Range": "bytes=0-7"}
+            for camera in CAMERAS:
+                identity = next(item for item in records if item.camera_id == camera)
+                path = historical.media_path(identity)
+                self.assertEqual(historical.request(server, "GET", path)[0], 401)
+                status, _, content = historical.request(server, "GET", path, headers)
+                self.assertEqual((status, content[4:8]), (206, b"ftyp"))
+        expected_prefix = set(records)
+        for camera in CAMERAS:
+            self.wait(lambda: any(row.segment_id not in expected_prefix for row in self.archived(index, camera)),
+                      "continued publication after association", 40)
+        for identity in records:
+            indexed = next(row for row in self.archived(index, identity.camera_id) if row.segment_id == identity)
+            self.verify_export(archive, indexed)
+        print(json.dumps({"resolved_anchors": 9, "unresolved_cases": [status.value for _, status in cases],
+                          "association_ms": distribution(latencies), "inspection_ms": distribution(inspections_ns),
+                          "recordings": len(records), "recorded_frames": len(oracle), "detector_references": len(refs.detector),
+                          "coverage_ranges": len(coverage), "inspection_seconds": inspection_seconds,
+                          "inspection_resources": inspection_resources,
+                          "max_raw_inspection_bytes": (MAX_FRAMES_PER_SEGMENT + 1) * STRIPE,
+                          "fresh_admissions_during_inspection": admissions_during_inspection,
+                          "anchors": [[item.context.camera, item.context.reader_generation, item.anchor.value,
+                                       item.detector.source.scope.publisher_generation, item.detector.source.sequence,
+                                       item.segment.session_id, item.segment.segment_seq, item.presentation.pts,
+                                       str(item.presentation.time_base), item.presentation.origin_pts, item.segment_offset_us]
+                                      for _, result in rows for item in result.anchors],
+                          "historical": [401, 206]}), flush=True)

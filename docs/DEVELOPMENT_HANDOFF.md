@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P3 Phase 3C Increment 2 passed Windows feasibility for idempotent local event persistence and explicit restart recovery. Increment 1 retains its PASS for bounded event confirmation. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production model selection, formal verification and Raspberry Pi testing remain open.
+**Status.** P3 Phase 3C Increment 3 passed Windows feasibility for read-only event-to-recording association using synthetic frame identity. Increments 1 and 2 retain their PASS for bounded event confirmation, idempotent event persistence and explicit restart recovery. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production model selection, formal verification and Raspberry Pi testing remain open.
 
 **Evidence.** Current behavior is based on the source and tests. The latest timing evidence uses generated media and disposable loopback archives. Earlier physical-camera, VLC, probe and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -32,7 +32,8 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 | [experiments/model_adapter.py](../experiments/model_adapter.py), [tests/test_model_adapter.py](../tests/test_model_adapter.py) | Trusted adapter contracts, bounded activation and result handling, deterministic lifecycle tests, and an authorized synthetic loopback experiment. |
 | [experiments/model_selection.py](../experiments/model_selection.py), [tests/test_model_selection.py](../tests/test_model_selection.py) | Host-bound real-model registry with provisional NanoDet selection, explicit alternatives and negotiated detector profiles. |
 | [experiments/event_confirmation.py](../experiments/event_confirmation.py), [tests/test_event_loopback.py](../tests/test_event_loopback.py) | Bounded temporal event policy over current model results and a disposable two-camera live integration fixture. |
-| [experiments/event_persistence.py](../experiments/event_persistence.py), [tests/test_event_persistence.py](../tests/test_event_persistence.py) | Isolated SQLite transitions, bounded idempotent delivery, explicit terminated-run recovery and process-crash verification. |
+| [experiments/event_persistence.py](../experiments/event_persistence.py), [tests/test_event_persistence.py](../tests/test_event_persistence.py) | Isolated SQLite transitions, bounded idempotent delivery, explicit terminated-run recovery and validated read-only access to committed events. |
+| [experiments/event_association.py](../experiments/event_association.py), [tests/test_event_association.py](../tests/test_event_association.py), [tests/test_association_media.py](../tests/test_association_media.py) | Read-only association of discrete committed event evidence to finalized recording segments, with independent synthetic frame and presentation evidence. |
 | [experiments/yolox_adapter.py](../experiments/yolox_adapter.py), [experiments/run_yolox_trial.py](../experiments/run_yolox_trial.py) | Pinned local OpenCV Zoo YOLOX-S adapter with OpenCV DNN and explicit experimental ONNX Runtime CPU execution, plus equivalence and timed recording trials. |
 | [experiments/nanodet_adapter.py](../experiments/nanodet_adapter.py), [experiments/onnx_cpu.py](../experiments/onnx_cpu.py) | Verified FP32 NanoDet through the trusted registry, with the same CPU session settings as YOLOX-S and model-specific preprocessing and decoding. |
 | [scripts/recording_index.py](../scripts/recording_index.py) | Local SQLite catalog for both cameras, with trusted publication registration, inventory filters, timing updates, and offline and incremental reconciliation. |
@@ -69,6 +70,77 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and live and historical deployment, LAN access, production rolling retention, capture-UTC calibration, audio, inference, events, the integrated dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P3 Phase 3C Increment 3 read-only event-to-recording association
+
+**Read boundary.** `read_committed_event` opens the supplied trusted event database with SQLite URI mode `ro` and query-only enabled. A single read transaction validates the existing v1 schema and reads one primary-key row with bounded payload sizes. Reconstructed confirmation and closure data must pass the existing validation and re-encode to the stored payload, with coherent event, run, camera and transition identities. The outcome distinguishes open, closed, recovered, missing, unavailable, incompatible and invalid requests. The reader closes before media inspection and never claims ownership. Association uses the existing v2 `RecordingCatalog.get_recording` API for at most three exact identities per event. It receives metadata only and never opens a media path.
+
+**Reference bridge.** A trusted observer supplies immutable detector references keyed by collector run, camera, model version, activation, reader generation, frame sequence and observed host time. The reference joins this identity to a decoded synthetic source marker. A separate trusted observer supplies bounded source-marker and decoded presentation evidence from canonical finalized recording segments. Reference coverage certifies exhaustive eligibility for the supplied source-sequence ranges. It is not inferred from a plausible nearby match. Source marker identity includes the physical fixture-run ID, camera, publisher generation and frame ordinal. Collector and source identities remain distinct in the interface even when a test uses the same UUID for both.
+
+**Association results.** Each event returns separate immutable anchors for first qualifying, confirmation and the latest qualifying evidence from a committed observed terminal. Open and administratively recovered events return the first two. Results include event and collector identity, original evidence, detector and recording reference identities where established, a canonical segment where verified and the presentation evidence or explicit unresolved status. Missing bridges or recordings, foreign identities, duplicate evidence, distinct candidate segments, insufficient coverage, invalid or unavailable catalogs, incomplete timing, out-of-range or unrepresentable positions and resource caps all fail closed. Candidate ambiguity is evaluated before catalog lookup. There is no publication-time or nominal-frame-rate fallback.
+
+For a verified segment, exact arithmetic computes `(packet_pts - origin_pts) × time_base`. Only an exact integer microsecond inside `[0, duration)` is returned. A known catalog media interval provides an additional extent check. It does not create a verified session-relative position. Session-position and production capture UTC stay unknown in this increment. A surviving canonical segment is point-in-time evidence and media retrieval still requires the existing authorization and managed access boundary. The anchors describe discrete evidence, with no assertion about continuous event footage.
+
+**Bounds and inspection.** The association accepts up to 2,048 detector references, eight candidate recordings, 1,024 decoded frames per recording and 16 coverage ranges. The trusted test inspector cross-checks the decoded gray marker stripe and showinfo timestamps against an independently probed complete packet PTS ledger, sorted by presentation time. It requires one-to-one correspondence, unique native PTS and markers, monotonic decode-order DTS and positive packet durations. A corroborated stream start and first packet presentation time provide the local origin. No catalog read transaction remains open during inspection. Each scan limits packets and frames, native subprocess time, frame-buffer width and height, and aggregate inspection time. The generated reorder test uses B-frames with a nonzero presentation origin.
+
+**Pre-change gate.** The unchanged `py -B -m unittest discover -s tests -p test_live_recording_index.py -k test_large_archive_yields_to_live_notifications_and_uses_bounded_work -v` passed in 4.046 s before edits. The 180-row fixture registered a live segment in 172.29 ms with a 150 ms held probe and batch size four.
+
+**Recovered verification.** The prior focused run passed association 8/8 (0.156 s), persistence 10/10 (1.445 s), event confirmation 11/11 (0.002 s), detector input 11/13 (1.184 s), catalog 13/13 (3.534 s), media access 22/23 (1.360 s), packet seek 12/13 (2.589 s), decoder 10/11 (4.464 s), recording 18/18 (3.066 s), live index 13/13 (6.786 s) and historical playback 14/14 (7.885 s). Before that focused run, the new deterministic fixture failed setup because its synthetic session ID omitted the six microsecond digits required by the catalog. The fixture ID was corrected without changing the assertions. The earlier default suite ran 359 tests in 4,518.992 s with 45 skips and one error. The unchanged `test_coverage_work_limit_never_reports_partial_absence_or_counts` reached the existing 150 ms catalog deadline. The cause of the long run and the deadline error was not established. The recovered media evidence is from the successful independent opt-in run and precedes this failed default suite.
+
+**Final Windows regression.** The unchanged catalog query suite passed 13/13 in 4.024 s, including the case that previously reached the deadline. Default discovery passed 314 of 359 in 300.232 s with 40 opt-in skips and five platform or fixture-capability skips. The generated B-frame case, live indexing regression gate and Chrome historical playback ran in the default suite. The default run and live opt-in ran separately. No assertions or budgets changed during the reruns. The corresponding logs are `coverage-rerun.log`, `default-rerun.log` and `association-media.log` in the evidence directory below.
+
+**Independent media results.** The media opt-in passed both tests in 105.774 s on the Windows development host using FFmpeg/FFprobe 9.1 and MediaMTX 1.23.0. The generated MP4 case verified 30 decoded scoped markers in a B-frame stream with packet PTS out of presentation order. It recovered an origin of 360,000 ticks and last PTS of 490,500 at a 1/90,000 time base. The live fixture then streamed two synthetic 1080p20 sources with seven complementary-cell marker bands. Six bands carry the run UUID and the seventh carries camera, publisher generation and frame ordinal. The detector decoded the marker at admission. All persisted live detector source PTS fields were empty. The independent recording inspection decoded 2,574 unique markers across five MP4s. A fixture oracle used those decoded markers and the packet ledger to check segment identity and native PTS. The declared event windows placed A's first and confirming frames before a segment cut and its final qualifying frame after the cut, while both B events were within single segments on either side of a reconnect.
+
+| Camera and publisher generation | Anchor | Source ordinal | Session and segment | PTS / origin at 1/90,000 | Local offset (µs) |
+| --- | --- | ---: | --- | --- | ---: |
+| A, 1 | First | 500 | A session, 0 | 2,173,500 / 13,500 | 24,000,000 |
+| A, 1 | Confirmation | 512 | A session, 0 | 2,227,500 / 13,500 | 24,600,000 |
+| A, 1 | Latest | 768 | A session, 1 | 666,000 / 0 | 7,400,000 |
+| B, 1 | First | 80 | B original session, 0 | 283,500 / 13,500 | 3,000,000 |
+| B, 1 | Confirmation | 92 | B original session, 0 | 337,500 / 13,500 | 3,600,000 |
+| B, 1 | Latest | 160 | B original session, 0 | 643,500 / 13,500 | 7,000,000 |
+| B, 2 | First | 80 | B reconnected session, 0 | 238,500 / 58,500 | 2,000,000 |
+| B, 2 | Confirmation | 92 | B reconnected session, 0 | 292,500 / 58,500 | 2,600,000 |
+| B, 2 | Latest | 160 | B reconnected session, 0 | 598,500 / 58,500 | 6,000,000 |
+
+The run log retains the exact canonical session IDs. B's reader generation changed from 2 to 3 with a new recording session, and A retained generation 1 and its original recorder process. The live test resolved nine expected anchors and kept six deliberately modified first-anchor cases unresolved. They exercised missing bridge, wrong reader generation, wrong camera, duplicate bridge, multiple candidate segments and insufficient coverage. The other anchors in those negative-case calls remained individually evaluable. Both recorders continued publishing and indexing, the five inspected MP4s passed strict decode, and the existing historical endpoints returned 401 and 206 as appropriate. Event database bytes and the recording index row snapshot matched before and after association. Both databases passed integrity and foreign-key checks.
+
+| Measurement | Observed result |
+| --- | --- |
+| Committed-event read plus association, 3 cases | 8.056 ms minimum, 8.418 ms median, 15.977 ms max |
+| Independent MP4 inspection, 5 files | 297.794 ms minimum, 772.548 ms median, 781.168 ms max |
+| Inspection window | 3.421 s, with 17 new detector admissions per camera |
+| Evidence retained | 734 detector references, 2,574 recorded frames, 3 coverage ranges |
+| Raw marker stripe cap | 9,184,000 bytes per inspection subprocess |
+| Sampled fixture, recorder and detector processes, 6 samples | 39.28% of one logical CPU and 184.98 MiB peak simultaneous RSS |
+
+The process sample excludes the publisher, relay and short-lived inspection subprocesses. The per-file latency includes FFprobe and decoding. The stripe cap applies to captured raw marker bytes. These Windows measurements are limited to the disposable fixture and establish discrete evidence positions.
+
+**Reproduction.** Use Python 3.12.2 and the installed Windows FFmpeg, FFprobe and MediaMTX tools on PATH. Set `LAVN_TEST_BROWSER` to the local Chrome executable for the browser regression. Run the default suite independently of the live fixture. Development logs are under `$env:TEMP/lavn-event-association`.
+
+```powershell
+py -u -B -m unittest discover -s tests -p test_event_association.py -v
+$env:LAVN_RUN_EVENT_ASSOCIATION = '1'
+py -u -B -m unittest discover -s tests -p test_association_media.py -v
+Remove-Item Env:LAVN_RUN_EVENT_ASSOCIATION
+py -u -B -m unittest discover -s tests -p test_recording_media_queries.py -v
+py -u -B -m unittest discover -s tests -v
+```
+
+| Criterion | Windows feasibility verdict and evidence |
+| --- | --- |
+| EA-1 | **PASS.** Deterministic cases exercised committed-state retrieval, missing and incompatible inputs, and canonical catalog reads. The live snapshots and SQLite integrity checks verified both stores after association. The event and recording schema versions stayed at v1 and v2. |
+| EA-2 | **PASS.** Detector admission and independent recording decode recovered the scoped markers. The recording inspection cross-checked decoded timestamps with the complete FFprobe packet ledger. |
+| EA-3 | **PASS.** The fixture oracle verified the canonical segment and native presentation position for each of the nine expected anchors. |
+| EA-4 | **PASS.** Deterministic tests covered exact arithmetic, the inclusive start and exclusive end, fractional microseconds and missing timing. The generated B-frame fixture verified reordered packets and a nonzero origin. |
+| EA-5 | **PASS.** Both B events resolved within their own segments. A resolved across adjacent segments. These are discrete anchor positions. |
+| EA-6 | **PASS.** Six deliberately altered live anchors and the deterministic missing, conflicting, incomplete and unsupported cases stayed unresolved. |
+| EA-7 | **PASS.** Deterministic scope checks covered camera, collector run, activation, reader generation and publisher generation. B reused source ordinals after reconnect in a distinct generation and recording session while A continued. |
+| EA-8 | **PASS.** Frozen provenance and cap tests bounded detector references, candidate recordings, per-recording evidence, coverage, and exact catalog lookups. The independent inspector enforced packet, frame, output and time limits. |
+| EA-9 | **PASS.** Both cameras continued inference, recording and publication during the experiment. Persisted transitions survived inspection, all five inspected MP4s decoded strictly, and historical authorization returned 401 and 206. |
+| EA-10 | **PASS.** The unchanged default rerun passed with declared skips. Python syntax, tracked and new-file whitespace, schema and read-only scope checks passed. The opt-in fixture verified owned children exited, and post-run inspection found no remaining checked fixture directories or known inspector processes. |
+
+**Overall verdict.** PASS for synthetic Windows feasibility. This evidence supports future CLP-1 / VT-5 planning. Continuous interval coverage, physical-camera source identity, production capture UTC, Raspberry Pi performance and deployment, and formal CLP-1 / VT-5, SYS-6 / VT-7, DET-1 / VT-3, STO-1 / VT-6 and SEC-2 / VT-8 remain open. NET-2 remains 5 ± 1 fps, RM-7 remains PARTIAL PASS and automatic production retention deletion stays disabled. The next step is to verify a bounded read-only plan that reports retrievable ranges and gaps between qualified event anchors and validates each proposed range through existing authorized media access.
 
 ### P3 Phase 3C Increment 2 idempotent event persistence and restart recovery
 
@@ -1889,10 +1961,10 @@ The 60 s primary probe and continuous primary run are proposed for Pi bring-up. 
 
 | Priority | Task and dependency | Proposed acceptance evidence |
 | --- | --- | --- |
-| 1 | P3 read-only event-to-recording association feasibility on disposable fixtures. | Establish an independently verified timing reference for synthetic event evidence and indexed recordings. Exercise source gaps, reconnects and interrupted events, with unresolved associations where timing is ambiguous. |
+| 1 | P3 gap-aware event-footage retrieval planning on disposable fixtures. | Verify coverage between qualified anchors across adjacent segments, with explicit gaps, unavailable media and uncertain endpoints. Validate each proposed range through the existing authorized media boundary. |
 | 2 | Deploy on the Raspberry Pi 5 and verify physical recovery and model profiles. | Check camera profiles, ONVIF discovery, 1080p and inference capacity, and POSIX SIGTERM cleanup. Measure useful detection throughput with recording active before choosing production model settings. Agree on the VT-2 loss method and outage protocol. Measure sustained cadence and loss against 18–22 fps and ≤1%, record RTSP reachability and first advancing video, and check peer archive continuity. Evaluate the 5 s loss-report target separately from the 30 s recovery criterion. |
 | 3 | Verify retention capacity and relay isolation on the target. | Measure actual bitrate, usable storage, buffered and staged growth, and write endurance. Establish operating headroom and validate least-privilege deployment. Evaluate safe POSIX deletion and power-loss recovery on disposable target storage as separate work before any production activation or formal VT-6. |
 | 4 | Revisit source timing when authorized camera and target testing are available. | Characterize sender clock and exposure-to-encoder delay with a synchronized optical reference. Use a packet audit hook or trace only if a capture-time requirement justifies it. |
 | 5 | Build event clips, authentication, notifications, and dashboard features as upstream interfaces stabilize. | Execute VT-5 through VT-9 as applicable, the model benchmark, and VAL-1. Demonstrate offline core operation and keep captured video on premises. |
 
-**Next milestone.** Evaluate read-only association of persistent events to recordings using a verified shared timing reference on disposable fixtures. Keep NanoDet as the provisional experimental selection and YOLOX-S as a reference. The future setup wizard should offer a recommended default and compatible user-selected models. Preserve the formal NET-2 baseline. Classical motion detection remains optional. Raspberry Pi inference, storage behavior and process isolation, physical-camera recovery, formal detection accuracy and security verification remain open.
+**Next milestone.** Validate gap-aware plans for authorized event-footage retrieval on disposable fixtures. Establish continuous coverage separately from discrete anchors and expose unresolved endpoints. Keep NanoDet as the provisional experimental selection and YOLOX-S as a reference. The future setup wizard should offer a recommended default and compatible user-selected models. Preserve the formal NET-2 baseline. Classical motion detection remains optional. Raspberry Pi inference, storage behavior and process isolation, physical-camera recovery, formal detection accuracy and security verification remain open.
