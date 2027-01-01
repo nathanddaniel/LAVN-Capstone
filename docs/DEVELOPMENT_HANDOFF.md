@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P3 Phase 3D Increment 1 passed synthetic Windows feasibility for atomic notification registration and bounded delivery to a local test sink. P3 Phase 3C Increment 9 retains its PASS for authorized sequential Chromium playback across one verified recording cut. Increment 8 retains its PASS for bounded logical clips and authorized unit retrieval. Increment 7 retains its PASS for single-span Chromium playback, Increment 6 for source-bound rendering, Increment 5 for authorized consumption, Increment 4 for bounded retrieval planning with explicit gaps, and Increment 3 for discrete read-only association. Increments 1 and 2 retain their PASS for bounded event confirmation, idempotent event persistence and explicit restart recovery. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production notification and playback architecture, model selection, formal verification and Raspberry Pi testing remain open.
+**Status.** P3 Phase 3D Increment 2A passes synthetic Windows feasibility after correcting the authorization failure that left Increment 2 at PARTIAL PASS. Increment 1 retains its PASS for atomic notification registration and bounded delivery to a local test sink. P3 Phase 3C Increment 9 retains its PASS for authorized sequential Chromium playback across one verified recording cut. Increment 8 retains its PASS for bounded logical clips and authorized unit retrieval. Increment 7 retains its PASS for single-span Chromium playback, Increment 6 for source-bound rendering, Increment 5 for authorized consumption, Increment 4 for bounded retrieval planning with explicit gaps, and Increment 3 for discrete read-only association. Increments 1 and 2 retain their PASS for bounded event confirmation, idempotent event persistence and explicit restart recovery. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production notification and playback architecture, model selection, formal verification and Raspberry Pi testing remain open.
 
 **Evidence.** Current behavior is based on the source and tests. The latest timing evidence uses generated media and disposable loopback archives. Earlier physical-camera, VLC, probe and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -74,6 +74,152 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and live and historical deployment, LAN access, production rolling retention, capture-UTC calibration, audio, inference, events, the integrated dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P3 Phase 3D Increment 2A authorization failure semantics correction
+
+**Independent finding and reproduction.** Increment 2 passed its original focused and live checks, but independent review reproduced a silent omission. With A and C authorized, A's policy raised an exception while C could still be evaluated. The old Boolean helper treated A as denied. The source became `accepted` on its first attempt, and SQLite recorded a one-recipient expansion with only C pending. Replay after policy recovery reused that incomplete expansion. The new deterministic reproduction failed on the original code in 0.077 s with the same persisted result.
+
+**Targeted correction.** `experiments/event_recipients.py` now distinguishes exact allow and deny results, unavailable evaluation when policy raises, and invalid evaluation when a response is malformed. Fan-out commits only if every candidate's decision is resolved. A definitive denial may exclude a candidate, including when it leaves a valid empty set. Unavailability or invalid policy returns a normal bounded source retry before any expansion or recipient work is written. The canonical source key, committed recipient set and recipient-specific delivery keys still govern replay and prevent retroactive additions.
+
+At dispatch and immediately before inbox publication, only exact allow permits progress. Explicit denial still suppresses delivery. Unavailable and invalid decisions take the existing retry path, using the original three-attempt budget and 100 and 200 ms delays. Exhaustion is terminal failure when the inbox establishes that there is no receipt. An unreadable inbox can leave the final disposition ambiguous. Previously recorded receipt evidence is reconciled before any new transport handoff. Recipient reads return no content for every non-allow result. The correction changes no SQLite schema, capacity policy, fairness rule or production path.
+
+**Focused Windows evidence.** `tests/test_event_recipients.py` covers a single and complete policy outage, a malformed response after an allowed candidate, valid zero-recipient resolution, source and recipient exhaustion, failure after transport preparation, inaccessible receipt evidence, and an abrupt process exit after the source persisted an authorization retry. Recovery preserved the same canonical key and produced exactly one local inbox receipt each for A and C. The existing tests for definitive revocation, cross-camera isolation, prior receipt reconciliation, capacity deferral and retry fairness still run.
+
+| Focused suite | Passed | Duration |
+| --- | ---: | ---: |
+| Recipient delivery | 20/20 | 5.644 s |
+| Notification outbox | 14/14 | 3.845 s |
+| Event confirmation | 11/11 | 0.005 s |
+| Event persistence | 10/10 | 2.048 s |
+| Event association | 8/8 | 0.154 s |
+| Event retrieval | 11/11 | 1.187 s |
+| Recording catalog | 13/13 | 3.759 s |
+| Historical HTTP | 14/14 | 8.180 s |
+
+**Recovered verification.** The recipient loopback and default Windows discovery both completed before the usage interruption. The recovered logs report 1/1 in 98.758 s for the isolated loopback and 411 of 459 passed in 421.069 s for default discovery with 48 declared skips. The skips were 43 opt-in cases and five platform or privilege cases. Unrun capabilities are **NOT VERIFIED**. The default suite used the unchanged 150 ms catalog-query budget and assertions. Its cooperative interruption measured 156.0 ms, and the indexing gate observed live registration at 166.81 ms during the 150 ms held probe. No implementation changes followed these runs. A fresh recipient suite on resumption passed 20/20 in 5.874 s. Syntax, whitespace, staging, credential-pattern and preserved-file hash checks passed. The cleanup check found no matching disposable databases, browser profiles, drivers, relay or native media processes.
+
+In the isolated rerun the unchanged 10 s detector gate admitted 50 frames per camera. All eight expected inbox receipts matched the original matrix. There was one intentional retry and one explicit publication-time suppression. Each camera had a receipt while its event remained open and before its first finalized MP4 existed. The seven healthy first-attempt receipts took 62–172 ms from confirmation, with a 125 ms median. The intentional retry arrived at 281 ms, and all eight receipts had a 133 ms median. Both recorders remained at one launch, indexed throughout the fixture, and retained strict decode and historical access behavior. All seven fixture databases passed integrity and foreign-key checks. The host used Windows build 26300 with Python 3.12.2, SQLite 3.43.1, FFmpeg/FFprobe 9.1, MediaMTX 1.23.0, Chromium 159 and Node 24.
+
+**Reproduction.** On Windows put local FFmpeg, FFprobe, MediaMTX and Node on PATH, and set `LAVN_TEST_BROWSER` to the installed Chromium executable. The live synthetic recipient trial runs separately from default discovery. Logs are in the local temporary `lavn-recipient-auth-correction` directory.
+
+```powershell
+py -B -m unittest discover -s tests -p test_event_recipients.py -k initial_fanout_policy_outage -v
+foreach ($suite in 'event_recipients','event_notifications','event_confirmation','event_persistence','event_association','event_retrieval','recording_catalog','recording_http') {
+    py -u -B -m unittest discover -s tests -p "test_$suite.py" -v
+}
+$env:LAVN_RUN_EVENT_CONFIRMATION = '1'
+$env:LAVN_RUN_EVENT_RECIPIENTS = '1'
+py -u -B -m unittest discover -s tests -p test_event_loopback.py -k authorized_recipient_receipts -v
+Remove-Item Env:LAVN_RUN_EVENT_CONFIRMATION, Env:LAVN_RUN_EVENT_RECIPIENTS
+py -u -B -m unittest discover -s tests -v
+```
+
+| Criterion | Reassessment after the correction |
+| --- | --- |
+| RN-1 | **PASS.** Event-store schemas and production code are unchanged. Existing event persistence, recipient compatibility and historical HTTP tests passed. |
+| RN-2 | **PASS.** A single uncertain decision and a complete outage leave the expansion unresolved. Recovery commits precisely A and C, and definitive denials can still produce a resolved partial or empty expansion. |
+| RN-3 | **PASS.** Invalid or unavailable authorization yields no protected read or publication. The independent inbox matrix found no unintended receipt. |
+| RN-4 | **PASS.** Explicit revocation still suppresses work without reactivation and leaves unaffected recipients operational. |
+| RN-5 | **PASS.** Policy failure uses retry rather than suppression. Exhaustion preserves failure or ambiguity according to receipt evidence, and legitimate durable receipts remain accurate. |
+| RN-6 | **PASS.** Policy retries consume the existing three-attempt budget. Capacity deferral, due-work fairness and existing resource limits passed their regressions. |
+| RN-7 | **PASS.** All eight expected receipts were observed within 281 ms of confirmation in the isolated synthetic rerun. |
+| RN-8 | **PASS.** Both cameras had an open-event receipt before their first finalized MP4. |
+| RN-9 | **PASS.** Process restart recovered the persisted authorization retry with the original keys and one receipt per authorized recipient. Recording, indexing, inference and strict decode continued. |
+| RN-10 | **PASS.** Focused and default regression, the isolated loopback, database integrity, scope and cleanup passed with the declared skips. |
+
+**Overall verdict.** PASS for Increment 2A in the verified Windows synthetic scope. Previously committed incomplete expansions retain their original recipient set and need separate review if they exist. Formal SYS-6 / VT-7 and SEC-2 / VT-8 verification and the existing project constraints remain in effect. Increment 3 is pending independent engineering review.
+
+### P3 Phase 3D Increment 2 authorized local recipient notification delivery
+
+**Traceability.** SYS-6 and VT-7 require user delivery within 30 seconds of the confirmed-event decision. This experiment times independently observed durable receipt in a disposable local inbox. SEC-2 and VT-8 address authentication and local data privacy. Independent camera and event grants, denied reads and authorized publication exercise related controls in the synthetic service boundary. Human acknowledgment, browser presentation, external delivery and formal SYS-6 / VT-7 and SEC-2 / VT-8 verification remain open. [Approved project blueprint, PDF pages 13, 22 and 26](_ELEC490_Group1_ProjectBlueprint.pdf)
+
+**Architecture and compatibility.** The existing outbox worker supplies the canonical confirmation key to the local fan-out adapter. The adapter resolves camera and provenance from the validated committed event. One transaction in a separate versioned disposable ledger records the authorized candidate set, including an explicit zero-recipient decision. The adapter accepts source work after that transaction commits. Confirmation plus the immutable recipient ID form a validated `<32 hex>:confirmed/<32 hex>` delivery identity. A duplicate registration uses the original set even after the registry changes. Ledger initialization requires a fresh v2 source and binds its file identity, an existing collector run and the inbox namespace for explicit resumption. The v1 and v2 event-store schemas and recording index stay unchanged. Separate stores add local transactions and independently inspectable receipt evidence.
+
+**Authorization and outcomes.** The trusted in-process registry owns active status, explicit camera grants, and independent event grants or exclusions. Its opaque recipient contexts carry no recording, clip or streaming permission. Missing, malformed or failing authorization is fail-closed. Transport preparation receives only the trusted delivery identity and runs outside transactions and registry locks. Current authorization is checked on each attempt and again under the same registry lock that orders grant changes and the inbox commit. One short bounded local inbox transaction makes publication durable. A denied recipient-facing read returns no payload or event metadata. The 77-byte fixture payload contains only the confirmed-event kind and canonical confirmation key. On restart the trusted caller supplies current grants for the same inbox namespace. The registry has no cross-process live grant synchronization.
+
+The durable states are pending, reserved, retry, transport accepted, received, suppressed, failed and ambiguous. Transport acceptance precedes the separate inbox commit. A worker first inspects the intended inbox when recovering an interrupted attempt. Durable evidence can reconcile a legitimately received notification after revocation without redispatch or disclosure. Unavailable receipt evidence can leave a terminal ambiguous outcome. Suppressed deliveries stay terminal when access returns. Candidate enrollment is fixed on initial registration for this experiment. These policies are experimental subscription semantics.
+
+**Bounds and fairness.** The deterministic pre-fix test admitted new work throughout three eight-item batches and reproduced starvation of an eligible source retry. Both workers now alternate lanes when new and scheduled work are eligible. The scheduled lane preserves its deadline and existing backward wall-clock recovery. The registry and fan-out are capped at eight recipients, pending recipient work at 64 rows, each worker batch at eight items and transport concurrency at one per ledger. The source receives a typed admission deferral when the ledger is full and can retry after capacity returns. A completed deferral refunds the reserved source attempt because it admitted no work. A process interruption before the refund can still consume a reservation. Normal attempts retain the three-attempt ceiling and 100 and 200 ms retry delays. The payload cap remains 96 bytes, SQLite lock waits are bounded at 50 ms per connection, and idle polls wait 50 ms. Transport receives a cooperative 500 ms deadline. Shutdown waits up to one second and reports an unfinished worker. The worker retains its exclusive slot until the callback returns or the process exits.
+
+**Fault verification.** Focused tests injected an abort during fan-out insertion and killed a separate process on either side of its commit. Source replay reused the committed pair keys. Reservation loss, SQLite contention, temporary unavailability, accepted transport with no receipt, lost acknowledgment after durable receipt, ambiguous inbox access, exhaustion and capacity deferral were exercised. An earlier test draft accidentally reused the pre-crash virtual time for the second child and therefore never reached the next eligible attempt. The controlled clock now advances according to the saved schedule. Tests also exercised malformed inputs, a mismatched inbox owner, policy errors and disabled, camera-revoked and event-revoked grants. With an uncooperative transport, grant mutation and new registration still completed and shutdown reported that the callback was active.
+
+**Initial two-camera evidence.** The first isolated trial passed in 101.600 s with eight independent inbox receipts, one predeclared temporary failure followed by a successful retry and one suppression after transport acceptance. Both cameras had an authorized receipt while the event was open and before their first indexed recording. All eight expected receipts arrived within 390 ms of confirmation. The seven first-attempt receipts ranged from 63 to 390 ms with a 218 ms median. Both recorders, indexing and inference continued. Historical ranges returned 206 for the separate authorized recording session and 401 without it.
+
+| Confirmation, by camera and sequence within trial | Expected inboxes | Observed inboxes |
+| --- | --- | --- |
+| Camera 01 #1 | A, C | A, C |
+| Camera 01 #2 | A | A |
+| Camera 01 #3 | C | C |
+| Camera 01 #4 | A, C | A, C |
+| Camera 02 #1 | B, C | B, C |
+
+Recipient A grants camera 01, B grants camera 02, C grants both and D is disabled. The predeclared exceptions exclude C from camera 01 #2, revoke A before inbox publication for camera 01 #3, and restore A for the next event. A's first camera 01 delivery is the separate intentional retry. D received zero notifications, and every observed receipt matched the matrix.
+
+**Final two-camera rerun.** The rerun passed in 101.415 s with the same eight receipts, one suppression and one intentional retry. Each camera had an open event with a durable inbox receipt before its first finalized MP4 was visible in the disposable recorder directory. The HTTP check rejected notification contexts as recording grants, rejected an exact recording grant as a notification grant and confirmed socket closure. Both recorders used one launch, admitted 50 detector frames each in the instrumented 10 s window, and indexed another recording each while the event database was write-locked. Model result counts were 230 valid results on camera 01 and 226 valid results plus one scripted failure on camera 02. The fixture passed strict decode of its four primary and two contention-phase exports. Integrity and foreign-key checks passed on the event store, recipient ledger, recording index and four inboxes.
+
+| Confirmation-relative observation, final rerun | Samples | Minimum | Median | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| Observed event and outbox commit | 5 | 0 ms | 16 ms | 16 ms |
+| Observed recipient-work commit | 5 | 31 ms | 78 ms | 109 ms |
+| Recipient dispatch that led to receipt | 8 | 93 ms | 141 ms | 266 ms |
+| Transport acceptance checkpoint | 8 | 94 ms | 141 ms | 266 ms |
+| Independently observed inbox receipt | 8 | 110 ms | 156.5 ms | 281 ms |
+| Healthy first-attempt inbox receipt | 7 | 110 ms | 141 ms | 203 ms |
+
+| Recipient and camera | Receipt samples | Minimum | Median | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| A, camera 01 | 3 | 140 ms | 141 ms | 281 ms |
+| B, camera 02 | 1 | 110 ms | 110 ms | 110 ms |
+| C, camera 01 | 3 | 172 ms | 188 ms | 203 ms |
+| C, camera 02 | 1 | 141 ms | 141 ms | 141 ms |
+| D and all other pairs | 0 | — | — | — |
+
+Timing used the same-run monotonic clock. A 0 ms measurement means both observations fell within a timer tick. The deliberate retry was dispatched 110 ms after its first attempt and its inbox receipt was observed 281 ms after confirmation. The sampled pending peak was two. The fixture's shared Python process reached 52,117,504 resident bytes and 28 threads during sampled registration. These samples include recording supervision, collection, model hosts and workers. Abrupt-process recovery tests use deterministic scheduling evidence and are outside the confirmation-relative timing sample.
+
+**Focused verification.** The pre-change 180-row indexing gate passed in 5.188 s, with 187.74 ms live registration during the unchanged 150 ms held probe. Existing notification, confirmation, persistence, association and retrieval suites passed 12/12, 11/11, 10/10, 8/8 and 11/11 before editing. After editing the same focused discovery commands passed recipient delivery 13/13 in 5.019 s, notification 14/14 in 4.252 s, confirmation 11/11 in 0.005 s, persistence 10/10 in 1.650 s, association 8/8 in 0.208 s, retrieval 11/11 in 1.406 s, recording catalog 13/13 in 4.369 s and historical HTTP 14/14 in 8.562 s.
+
+**Full Windows regression.** Default discovery passed 404 of 452 tests in 488.499 s. The 48 declared skips comprised 43 opt-in cases and five Windows privilege or platform cases. The unrun platform cases are **NOT VERIFIED**. The cooperative SQL query interrupted in 157.0 ms with the unchanged 150 ms catalog budget and original assertions. The indexing gate also passed with 172.22 ms live registration during the 150 ms held probe. The host ran Windows build 26300, AMD Ryzen 5 7520U, Python 3.12.2 with SQLite 3.43.1, FFmpeg/FFprobe 9.1, MediaMTX 1.23.0, Chromium 159 and Node 24.
+
+The first strengthened opt-in stopped in 33.246 s before confirming any events. The existing 10 s detector gate measured 34 and 33 admissions against its 40–60 assertion. The isolated rerun passed at 50 admissions per camera with the same gate and native deadlines.
+
+**Additional regressions and cleanup.** The existing confirmation, notification and persistence loopbacks passed 3/3 in 274.131 s. Python syntax, tracked and new-file whitespace, credential-pattern and scope checks passed. The final diff leaves the v1/v2 event store and production recorder, index, authorization and retention files untouched. The historical playback socket closed, recorder and relay children exited, and no matching disposable fixture directories or browser, driver or native media processes remained.
+
+**Reproduction.** Use Windows with local FFmpeg, FFprobe, MediaMTX and Node on PATH and `LAVN_TEST_BROWSER` pointing to Chromium. Keep the live experiments separate from default discovery. Logs are under the local temporary `lavn-recipient` directory.
+
+```powershell
+py -B -m unittest discover -s tests -p test_live_recording_index.py -k test_large_archive_yields_to_live_notifications_and_uses_bounded_work -v
+py -u -B -m unittest discover -s tests -p test_event_recipients.py -v
+py -u -B -m unittest discover -s tests -p test_event_notifications.py -v
+foreach ($suite in 'event_confirmation','event_persistence','event_association','event_retrieval','recording_catalog','recording_http') {
+    py -u -B -m unittest discover -s tests -p "test_$suite.py" -v
+}
+py -u -B -m unittest discover -s tests -v
+$env:LAVN_RUN_EVENT_CONFIRMATION = '1'
+$env:LAVN_RUN_EVENT_RECIPIENTS = '1'
+py -u -B -m unittest discover -s tests -p test_event_loopback.py -k authorized_recipient_receipts -v
+Remove-Item Env:LAVN_RUN_EVENT_RECIPIENTS
+$env:LAVN_RUN_EVENT_NOTIFICATIONS = '1'
+$env:LAVN_RUN_EVENT_PERSISTENCE = '1'
+py -u -B -m unittest discover -s tests -p test_event_loopback.py -k notifications_dispatch -k confirm_clear -k persist_and_replay -v
+Remove-Item Env:LAVN_RUN_EVENT_CONFIRMATION, Env:LAVN_RUN_EVENT_NOTIFICATIONS, Env:LAVN_RUN_EVENT_PERSISTENCE
+```
+
+| Criterion | Synthetic Windows evidence |
+| --- | --- |
+| RN-1 | **PASS.** Existing v1 and v2 suites pass with their original SQL definitions. A new ledger rejects a source with historical events, and resumption requires the same paired store. |
+| RN-2 | **PARTIAL PASS on the original code.** Pair keys and committed expansions survived interruption, but the independent review found that policy uncertainty could freeze an incomplete recipient set. Increment 2A records the correction. |
+| RN-3 | **PASS.** The independent inbox matrix matches the expected camera and event grants. Malformed policy results, unavailable policy, mismatched inboxes and unauthorized recipient contexts fail closed. |
+| RN-4 | **PASS.** Camera, event and active-state revocations prevent later receipt or reads. Revocation ordered after transport acceptance and before publication suppressed A while C continued. |
+| RN-5 | **PARTIAL PASS on the original code.** Separate durable inbox rows and terminal outcomes were established, but policy uncertainty could be recorded as suppression. Increment 2A distinguishes those outcomes. |
+| RN-6 | **PASS.** Both lanes progress with eligible competing work. Future due times, backward-clock recovery, capacity deferral, bounded batches, attempt limits and cooperative shutdown are tested. |
+| RN-7 | **PASS.** All eight expected inbox receipts were within 281 ms of confirmation on the final run. The seven healthy first-attempt receipts were within 203 ms. |
+| RN-8 | **PASS.** Each camera had an authorized open-event receipt before its first finalized MP4 existed. The recipient pipeline has no association, clip or playback dependency. |
+| RN-9 | **PARTIAL PASS on the original code.** Recording, indexing, inference, strict decode and historical HTTP authorization continued. Original restart tests preserved receipts, but replay could not restore the recipient omitted by the independent authorization fault. |
+| RN-10 | **PASS.** Integrity and foreign-key checks passed across seven fixture databases. Focused, default and opt-in regressions passed after the unchanged detector gate rerun. Shutdown, socket closure, cleanup, scope, syntax and whitespace checks passed. |
+
+**Implementation files and limitations.** `experiments/event_notifications.py` adds fair due-work selection and explicit admission deferral. `experiments/event_recipients.py` adds the registry, paired ledger, local transport boundary and isolated inboxes. `tests/test_event_notifications.py` and `tests/test_event_recipients.py` cover fairness and fault injection. `tests/test_event_loopback.py` and `tests/event_recipient_loopback.py` run the two-camera receipt oracle. A trusted process must load current registry permissions before resuming. Receipt recovery is specific to the idempotent disposable inbox. Pending work is bounded, and historical rows accumulate until the fixture is removed. Forced cancellation of callback code, browser presentation and production delivery remain open.
+
+**Independent review verdict on Increment 2.** PARTIAL PASS for Windows synthetic feasibility because unresolved authorization could suppress or omit an intended recipient. Increment 2A records the correction and its verification. Production capture UTC remains unknown. NET-2 stays at 5 ± 1 fps, NanoDet remains a provisional experimental model, RM-7 remains PARTIAL PASS and production automatic retention deletion stays disabled. HLS remains the provisional live transport. Production playback architecture remains undecided pending Raspberry Pi profiling.
 
 ### P3 Phase 3D Increment 1 durable local notification registration and delivery
 

@@ -31,6 +31,7 @@ import recording
 from recording_catalog import RecordingCatalog
 from recording_http import DevelopmentGrant
 from recording_index import RecordingIndex
+from recording_media import AuthorizationDecision
 
 
 @unittest.skipUnless(os.environ.get("LAVN_RUN_EVENT_CONFIRMATION") == "1"
@@ -58,7 +59,12 @@ class EventLoopbackTests(unittest.TestCase):
     def test_notifications_dispatch_while_both_recorders_run(self):
         self.run_confirmation_fixture(persist=True, notify=True)
 
-    def run_confirmation_fixture(self, *, persist, notify=False):
+    @unittest.skipUnless(os.environ.get("LAVN_RUN_EVENT_RECIPIENTS") == "1",
+                         "enable LAVN_RUN_EVENT_RECIPIENTS for the authorized recipient fixture")
+    def test_authorized_recipient_receipts_while_both_recorders_run(self):
+        self.run_confirmation_fixture(persist=True, recipients=True)
+
+    def run_confirmation_fixture(self, *, persist, notify=False, recipients=False):
         first, second = cameras = detector.CAMERAS
         expected = {
             first: ["confirmed", "cleared", "confirmed", "source_invalidated",
@@ -119,6 +125,7 @@ class EventLoopbackTests(unittest.TestCase):
         additional_exports = []
         run_id = uuid4().hex
         event_path = self.root / "events.sqlite3"
+        recipient_trial = None
         registered, accepted = {}, {}
         worker_stop = Event()
         worker_outcomes = []
@@ -198,10 +205,12 @@ class EventLoopbackTests(unittest.TestCase):
                 persistence_outcomes[outcome.value] += 1
                 if notify and outcome is StoreOutcome.APPLIED and transition.reason is None:
                     registered[transition.event_id + ":confirmed"] = monotonic_ns()
+                if recipient_trial is not None and outcome is StoreOutcome.APPLIED and transition.reason is None:
+                    recipient_trial.committed(transition)
                 return outcome
 
         if persist:
-            event_store = TimedStore(event_path, notifications=notify)
+            event_store = TimedStore(event_path, notifications=notify or recipients)
             self.addCleanup(event_store.close)
             self.assertIs(event_store.claim(run_id), StoreOutcome.APPLIED)
             delivery = EventDelivery(event_store, run_id)
@@ -228,6 +237,10 @@ class EventLoopbackTests(unittest.TestCase):
 
         def append(batch):
             self.assertLessEqual(len(batch), len(cameras))
+            if recipient_trial is not None:
+                for item in batch:
+                    if item.reason is None:
+                        recipient_trial.expect(item)
             if persist:
                 self.assertTrue(all(outcome is StoreOutcome.APPLIED for outcome in delivery.deliver(batch)))
             for item in batch:
@@ -436,9 +449,15 @@ class EventLoopbackTests(unittest.TestCase):
                                          faults.FFPROBE, on_publish=lambda item: indexer.notify(item))
         index = RecordingIndex(archive, camera_ids=cameras, ffprobe=faults.FFPROBE)
         indexer = LiveRecordingIndex(store, cameras)
+        if recipients:
+            from event_recipient_loopback import RecipientTrial
+
+            recipient_trial = RecipientTrial(self, self.root, event_path, run_id, cameras, archive, detector.psutil)
         with ExitStack() as cleanup:
             indexer.start()
             cleanup.callback(indexer.shutdown)
+            if recipient_trial is not None:
+                recipient_trial.start(cleanup)
             if notify:
                 worker = NotificationWorker(event_path, local_sink)
                 thread = Thread(target=lambda: worker_outcomes.append(worker.serve(worker_stop)), daemon=True)
@@ -486,10 +505,20 @@ class EventLoopbackTests(unittest.TestCase):
                     with historical.running_server(catalog, DevelopmentGrant(frozenset(cameras)), token) as server:
                         headers = historical.sign_in(server, token) | {"Range": "bytes=0-7"}
                         for camera in cameras:
-                            path = historical.media_path(archived[camera][0].segment_id)
+                            identity = archived[camera][0].segment_id
+                            path = historical.media_path(identity)
+                            if recipient_trial is not None:
+                                for recipient, recipient_context in recipient_trial.contexts.items():
+                                    self.assertIs(server._authorize(recipient_context, identity, "read_recording"),
+                                                  AuthorizationDecision.DENY)
+                                    with self.assertRaises(ValueError):
+                                        recipient_trial.registry.change(
+                                            recipient, DevelopmentGrant(recordings=frozenset({identity})))
                             self.assertEqual(historical.request(server, "GET", path)[0], 401)
                             status, _, body = historical.request(server, "GET", path, headers)
                             self.assertEqual((status, body[4:8]), (206, b"ftyp"))
+                    if recipient_trial is not None:
+                        self.assertEqual(server.socket.fileno(), -1)
                     for camera, context in contexts.items():
                         append(engine.invalidate(context))
                         self.assertEqual([item.reason.value if item.reason else "confirmed" for item in transitions[camera]],
@@ -500,6 +529,7 @@ class EventLoopbackTests(unittest.TestCase):
                     if persist:
                         verify_persistence()
                     notifications_report = verify_notifications() if notify else None
+                    recipient_report = recipient_trial.verify(index.database_path) if recipient_trial is not None else None
                     print(json.dumps({"per_camera": {
                         camera: {"transitions": expected[camera], "counts": {k: seen[camera, k]
                                  for k in ("positive", "negative", "failure")}, "indexed": len(archived[camera]),
@@ -509,6 +539,7 @@ class EventLoopbackTests(unittest.TestCase):
                         "max_shallow_state_bytes": state_peak, "baseline_s": 10, "event_consumer_s": 10,
                         "baseline_resources": baseline, "event_resources": instrumented,
                         "notification": notifications_report,
+                        "recipient": recipient_report,
                         "historical_statuses": [401, 206]}), flush=True)
                 finally:
                     stop.set()

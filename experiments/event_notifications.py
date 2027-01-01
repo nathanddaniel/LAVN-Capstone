@@ -25,6 +25,7 @@ class SinkResult(Enum):
     ACCEPTED = "accepted"
     RETRY = "retry"
     FAILED = "failed"
+    DEFERRED = "deferred"  # Trusted sink refused admission before reserving any work.
 
 
 class _WorkerBusy(RuntimeError):
@@ -55,6 +56,24 @@ class Batch:
     storage: StoreOutcome
     results: tuple[SinkResult, ...] = ()
     backlog: bool | None = None
+
+
+class _FairDue:
+    """Give both the new-work and scheduled-work lanes a turn when eligible."""
+
+    def __init__(self):
+        self.scheduled_first = False
+
+    def take(self, db, select, order, now):
+        for scheduled in (self.scheduled_first, not self.scheduled_first):
+            lane = "> 0" if scheduled else "= 0"
+            row = db.execute(
+                f"{select} AND due_utc_ns {lane} ORDER BY due_utc_ns, {order} LIMIT 1"
+            ).fetchone()
+            if row is not None and not 0 < row["due_utc_ns"] - now <= MAX_ATTEMPTS * BACKOFF_NS:
+                self.scheduled_first = not scheduled
+                return row
+        return None
 
 
 @contextmanager
@@ -93,6 +112,7 @@ class NotificationWorker:
         self.sink = sink
         self.clock_ns = clock_ns
         self.utc_ns = utc_ns
+        self._due = _FairDue()
 
     @staticmethod
     def shutdown(stop, thread):
@@ -137,16 +157,13 @@ class NotificationWorker:
 
     def _reserve(self, store):
         now = self._utc()
-        row = store._db.execute(f"""
+        row = self._due.take(store._db, f"""
             SELECT confirmation_id, attempts, due_utc_ns FROM notification_outbox
-            WHERE {_PENDING} ORDER BY due_utc_ns, confirmation_id LIMIT 1
-            """).fetchone()
+            WHERE {_PENDING}
+            """, "confirmation_id", now)
         if row is None:
             return None
-        key, attempts, due = row
-        # A deadline farther away than any issued backoff indicates a wall-clock jump.
-        if 0 < due - now <= MAX_ATTEMPTS * BACKOFF_NS:
-            return None
+        key, attempts, _ = row
         if not key.endswith(":confirmed") or not _identity(event_id := key.removesuffix(":confirmed")):
             raise EventSchemaError("invalid outbox identity")
         notification = Notification(event_id)
@@ -162,12 +179,18 @@ class NotificationWorker:
             return notification, attempt
 
     def _finish(self, store, key, attempt, outcome):
-        due = self._utc() + attempt * BACKOFF_NS if outcome is SinkResult.RETRY else 0
+        if outcome is SinkResult.DEFERRED:
+            # Admission backpressure consumes no delivery attempt. A crash before this
+            # transaction may still consume the reservation, as for other interruptions.
+            status, used, due = "retry", attempt - 1, self._utc() + BACKOFF_NS
+        else:
+            status, used = outcome.value, attempt
+            due = self._utc() + attempt * BACKOFF_NS if outcome is SinkResult.RETRY else 0
         with store._transaction():
             changed = store._db.execute("""
-                UPDATE notification_outbox SET status=?, due_utc_ns=?
+                UPDATE notification_outbox SET status=?, attempts=?, due_utc_ns=?
                 WHERE confirmation_id=? AND status='in_flight' AND attempts=?
-                """, (outcome.value, due, key, attempt))
+                """, (status, used, due, key, attempt))
             if changed.rowcount != 1:
                 raise EventSchemaError("notification attempt lost ownership")
 

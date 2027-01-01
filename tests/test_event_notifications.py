@@ -86,6 +86,49 @@ class EventNotificationTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_eligible_retry_progresses_during_continuous_new_admission(self):
+        calls = []
+        with EventStore(self.path) as store:
+            self.assertIs(store.apply(RUN, confirmation()), StoreOutcome.APPLIED)
+
+            def dispatch(item, _deadline, _stop):
+                calls.append(item.event_id)
+                if len(calls) == 1:
+                    return SinkResult.RETRY
+                self.assertIs(store.apply(RUN, confirmation(f"{200 + len(calls):032x}")), StoreOutcome.APPLIED)
+                return SinkResult.ACCEPTED
+
+            worker = self.worker(dispatch)
+            self.assertEqual(worker.dispatch_batch(self.stop).results, (SinkResult.RETRY,))
+            self.tick_retry()
+            for ordinal in range(100, 108):
+                self.assertIs(store.apply(RUN, confirmation(f"{ordinal:032x}")), StoreOutcome.APPLIED)
+            for _ in range(3):
+                self.assertEqual(len(worker.dispatch_batch(self.stop).results), notifications.MAX_BATCH)
+            self.assertIn(IDENTITY, calls[1:3])
+            self.assertEqual(calls.count(IDENTITY), 2)
+            self.assertTrue(any(identity != IDENTITY for identity in calls[1:]))
+
+    def test_fresh_work_progresses_with_many_due_retries(self):
+        calls = []
+        fresh = f"{99:032x}"
+
+        def dispatch(item, *_):
+            calls.append(item.event_id)
+            return SinkResult.ACCEPTED if item.event_id == fresh else SinkResult.RETRY
+
+        with EventStore(self.path) as store:
+            for ordinal in range(16):
+                self.assertIs(store.apply(RUN, confirmation(f"{ordinal:032x}")), StoreOutcome.APPLIED)
+            worker = self.worker(dispatch)
+            for _ in range(2):
+                self.assertEqual(worker.dispatch_batch(self.stop).results, (SinkResult.RETRY,) * 8)
+            self.assertEqual(worker.dispatch_batch(self.stop).results, ())
+            self.tick_retry()
+            self.assertIs(store.apply(RUN, confirmation(fresh)), StoreOutcome.APPLIED)
+            self.assertEqual(len(worker.dispatch_batch(self.stop).results), notifications.MAX_BATCH)
+            self.assertIn(fresh, calls[16:18])
+
     def test_two_cameras_only_register_committed_confirmations_once(self):
         first, second = confirmation(), confirmation("2" * 32, camera="camera-2")
         with EventStore(self.path) as store:
