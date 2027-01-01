@@ -21,6 +21,7 @@ from .event_persistence import (
 MAX_RECIPIENTS = 8
 MAX_PENDING = 64
 MAX_GRANTS = 64
+MAX_INBOX_SNAPSHOT = 8
 _READY = "status IN ('pending','reserved','retry','accepted')"
 _LEDGER = (
     "CREATE TABLE binding (source TEXT, device TEXT, inode TEXT, run TEXT, inbox_root TEXT) STRICT",
@@ -68,6 +69,18 @@ class Transport(Enum):
     ACCEPTED = "accepted"
     RETRY = "retry"
     FAILED = "failed"
+
+
+class InboxStatus(Enum):
+    READY = "ready"
+    DENIED = "denied"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True)
+class InboxSnapshot:
+    status: InboxStatus
+    items: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -122,8 +135,8 @@ def _connect(path, mode="rw"):
     return db
 
 
-def _fixture_db(path, ddl, binding, *, create):
-    db = _connect(path, "rwc" if create else "rw")
+def _fixture_db(path, ddl, binding, *, create, read_only=False):
+    db = _connect(path, "rwc" if create else "ro" if read_only else "rw")
     application = 0x4C565244 if ddl is _LEDGER else 0x4C565249
     try:
         db.execute("PRAGMA foreign_keys = ON")
@@ -162,8 +175,9 @@ class RecipientRegistry:
         self._lock = RLock()
         self._grants, self._contexts = {}, {}
 
-    def _inbox(self, recipient, *, create=False):
-        return _fixture_db(self.root / f"{recipient}.sqlite3", _INBOX, (recipient, self.run_id), create=create)
+    def _inbox(self, recipient, *, create=False, read_only=False):
+        return _fixture_db(self.root / f"{recipient}.sqlite3", _INBOX, (recipient, self.run_id),
+                           create=create, read_only=read_only)
 
     def register(self, identity, grant, *, resume=False):
         if not _identity(identity) or type(grant) is not Grant:
@@ -324,6 +338,35 @@ class RecipientDelivery:
                 return self._inspect(key)
         except (ValueError, sqlite3.Error, OSError, EventSchemaError):
             return None
+
+    def browse_inbox(self, context):
+        """One read-only newest-receipt page, authorized before leaving the registry."""
+        try:
+            with self.registry._lock:
+                recipient = next((identity for identity, candidate in self.registry._contexts.items()
+                                  if candidate is context), None)
+                grant = self.registry._grants.get(recipient)
+                if type(grant) is not Grant or not grant.active:
+                    return InboxSnapshot(InboxStatus.DENIED)
+                with closing(self.registry._inbox(recipient, read_only=True)) as db:
+                    rows = db.execute("SELECT key,payload FROM receipt ORDER BY rowid DESC LIMIT ?",
+                                      (MAX_INBOX_SNAPSHOT,)).fetchall()
+                items = []
+                for encoded, payload in rows:
+                    key = DeliveryKey.parse(encoded)
+                    if key.recipient != recipient or payload != Notification(key.event_id).encode():
+                        raise EventSchemaError("invalid inbox receipt provenance")
+                    event = self._event(key.event_id)
+                    if event is None:
+                        raise EventSchemaError("missing inbox event provenance")
+                    decision = self.registry._authorize(recipient, event)
+                    if decision is _Authorization.ALLOW:
+                        items.append((key.confirmation, event.context.camera))
+                    elif decision is not _Authorization.DENY:
+                        return InboxSnapshot(InboxStatus.UNAVAILABLE)
+                return InboxSnapshot(InboxStatus.READY, tuple(items))
+        except (ValueError, sqlite3.Error, OSError, EventSchemaError):
+            return InboxSnapshot(InboxStatus.UNAVAILABLE)
 
     def _utc(self):
         now = self.utc_ns()

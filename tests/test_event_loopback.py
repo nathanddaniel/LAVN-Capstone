@@ -64,7 +64,12 @@ class EventLoopbackTests(unittest.TestCase):
     def test_authorized_recipient_receipts_while_both_recorders_run(self):
         self.run_confirmation_fixture(persist=True, recipients=True)
 
-    def run_confirmation_fixture(self, *, persist, notify=False, recipients=False):
+    @unittest.skipUnless(os.environ.get("LAVN_RUN_BROWSER_NOTIFICATIONS") == "1",
+                         "enable LAVN_RUN_BROWSER_NOTIFICATIONS for the Chromium recipient fixture")
+    def test_browser_notification_presentation_while_both_recorders_run(self):
+        self.run_confirmation_fixture(persist=True, recipients=True, browser_notifications=True)
+
+    def run_confirmation_fixture(self, *, persist, notify=False, recipients=False, browser_notifications=False):
         first, second = cameras = detector.CAMERAS
         expected = {
             first: ["confirmed", "cleared", "confirmed", "source_invalidated",
@@ -449,15 +454,25 @@ class EventLoopbackTests(unittest.TestCase):
                                          faults.FFPROBE, on_publish=lambda item: indexer.notify(item))
         index = RecordingIndex(archive, camera_ids=cameras, ffprobe=faults.FFPROBE)
         indexer = LiveRecordingIndex(store, cameras)
+        browser_trial = None
         if recipients:
             from event_recipient_loopback import RecipientTrial
 
-            recipient_trial = RecipientTrial(self, self.root, event_path, run_id, cameras, archive, detector.psutil)
+            recipient_trial = RecipientTrial(self, self.root, event_path, run_id, cameras, archive, detector.psutil,
+                                             steady=browser_notifications)
+        if browser_notifications:
+            from event_notification_browser_loopback import BrowserTrial
+            from notification_browser_fixture import BROWSER_AVAILABLE
+
+            self.assertTrue(BROWSER_AVAILABLE, "configure local Chromium and Node for the requested opt-in")
+            browser_trial = BrowserTrial(self, recipient_trial, detector.psutil)
         with ExitStack() as cleanup:
             indexer.start()
             cleanup.callback(indexer.shutdown)
             if recipient_trial is not None:
                 recipient_trial.start(cleanup)
+            if browser_trial is not None:
+                browser_trial.start(cleanup)
             if notify:
                 worker = NotificationWorker(event_path, local_sink)
                 thread = Thread(target=lambda: worker_outcomes.append(worker.serve(worker_stop)), daemon=True)
@@ -517,6 +532,8 @@ class EventLoopbackTests(unittest.TestCase):
                             self.assertEqual(historical.request(server, "GET", path)[0], 401)
                             status, _, body = historical.request(server, "GET", path, headers)
                             self.assertEqual((status, body[4:8]), (206, b"ftyp"))
+                            if browser_trial is not None:
+                                browser_trial.verify_session_isolation(server, path, headers)
                     if recipient_trial is not None:
                         self.assertEqual(server.socket.fileno(), -1)
                     for camera, context in contexts.items():
@@ -530,6 +547,7 @@ class EventLoopbackTests(unittest.TestCase):
                         verify_persistence()
                     notifications_report = verify_notifications() if notify else None
                     recipient_report = recipient_trial.verify(index.database_path) if recipient_trial is not None else None
+                    browser_report = browser_trial.verify() if browser_trial is not None else None
                     print(json.dumps({"per_camera": {
                         camera: {"transitions": expected[camera], "counts": {k: seen[camera, k]
                                  for k in ("positive", "negative", "failure")}, "indexed": len(archived[camera]),
@@ -540,6 +558,7 @@ class EventLoopbackTests(unittest.TestCase):
                         "baseline_resources": baseline, "event_resources": instrumented,
                         "notification": notifications_report,
                         "recipient": recipient_report,
+                        "browser_notifications": browser_report,
                         "historical_statuses": [401, 206]}), flush=True)
                 finally:
                     stop.set()

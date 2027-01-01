@@ -23,11 +23,13 @@ def _rows(path, query, parameters=()):
 
 
 class RecipientTrial:
-    def __init__(self, case, root, source, run, cameras, archive, psutil):
+    def __init__(self, case, root, source, run, cameras, archive, psutil, *, steady=False):
         self.case, self.source = case, source
         self.first, self.second = cameras
         self.archive, self.process = archive, psutil.Process(os.getpid())
-        self.expected = {self.first: ((_A, _C), (_A,), (_C,), (_A, _C)), self.second: ((_B, _C),)}
+        self.steady = steady
+        first_pairs = ((_A, _C),) * 4 if steady else ((_A, _C), (_A,), (_C,), (_A, _C))
+        self.expected = {self.first: first_pairs, self.second: ((_B, _C),)}
         self.seen = defaultdict(list)
         self.events, self.outbox, self.fanout = {}, {}, {}
         self.dispatches, self.transport_accepted, self.receipts = defaultdict(list), {}, {}
@@ -48,10 +50,10 @@ class RecipientTrial:
         camera = event.context.camera
         ordinal = len(self.seen[camera])
         self.case.assertLess(ordinal, len(self.expected[camera]))
-        if camera == self.first and ordinal == 1:
+        if not self.steady and camera == self.first and ordinal == 1:
             self.excluded = frozenset({event.event_id})
             self.registry.change(_C, Grant(self.both, excluded=self.excluded))
-        if camera == self.first and ordinal == 3:
+        if not self.steady and camera == self.first and ordinal == 3:
             prior = DeliveryKey(self.seen[camera][2], _A).encode()
             self.case.wait(lambda: _rows(self.pipeline.ledger, "SELECT status FROM delivery WHERE key=?", (prior,))
                            == [("suppressed",)], "camera-specific revocation settled", 5)
@@ -71,6 +73,8 @@ class RecipientTrial:
 
     def _transport(self, key, deadline, _stop):
         self.dispatches[key].append(deadline - DISPATCH_NS)
+        if self.steady:
+            return Transport.ACCEPTED
         camera, ordinal, _ = self.events[key.event_id]
         if (camera, ordinal, key.recipient) == (self.first, 0, _A) and len(self.dispatches[key]) == 1:
             return Transport.RETRY
@@ -78,6 +82,8 @@ class RecipientTrial:
 
     def _accepted(self, key, _deadline, _stop):
         self.transport_accepted[key] = monotonic_ns()
+        if self.steady:
+            return
         camera, ordinal, _ = self.events[key.event_id]
         if (camera, ordinal, key.recipient) == (self.first, 2, _A):
             self.registry.change(_A, Grant(frozenset()))
@@ -113,10 +119,11 @@ class RecipientTrial:
     def verify(self, index_path):
         expected = {DeliveryKey(event, recipient)
                     for event, (camera, ordinal, _) in self.events.items() for recipient in self.expected[camera][ordinal]}
-        revoked = DeliveryKey(self.seen[self.first][2], _A)
-        retried = DeliveryKey(self.seen[self.first][0], _A)
+        revoked = None if self.steady else DeliveryKey(self.seen[self.first][2], _A)
+        retried = None if self.steady else DeliveryKey(self.seen[self.first][0], _A)
+        suppressed = int(revoked is not None)
         self.case.assertEqual([len(self.seen[c]) for c in (self.first, self.second)], [4, 1])
-        self.case.wait(lambda: len(self.receipts) >= len(expected) and len(self._terminal()) == len(expected) + 1
+        self.case.wait(lambda: len(self.receipts) >= len(expected) and len(self._terminal()) == len(expected) + suppressed
                        and len(_rows(self.source, "SELECT 1 FROM notification_outbox WHERE status='accepted'")) == 5,
                        "independent inbox and ledger commits", 8)
         actual = set()
@@ -130,11 +137,14 @@ class RecipientTrial:
         self.case.assertEqual(actual, expected)
         self.case.assertEqual(set(self.receipts), expected)
         states = {DeliveryKey.parse(key): (status, attempts) for key, status, attempts in self._terminal()}
-        self.case.assertEqual(states, {key: ("received", 2 if key == retried else 1) for key in expected}
-                              | {revoked: ("suppressed", 1)})
+        expected_states = {key: ("received", 2 if key == retried else 1) for key in expected}
+        if revoked is not None:
+            expected_states[revoked] = ("suppressed", 1)
+        self.case.assertEqual(states, expected_states)
         self.case.assertIsNone(self.pipeline.read_receipt(self.contexts[_D], next(iter(actual)).encode()))
         self.case.assertEqual(set(self.fanout), {Notification(event).key for event in self.events})
-        self.case.assertEqual(sum(selected for selected, in _rows(self.pipeline.ledger, "SELECT selected FROM expansion")), 9)
+        self.case.assertEqual(sum(selected for selected, in _rows(self.pipeline.ledger, "SELECT selected FROM expansion")),
+                              len(expected_states))
         samples, per_pair = defaultdict(list), defaultdict(list)
         early = set()
         for key, (when, state, finalized) in self.receipts.items():
@@ -167,9 +177,11 @@ class RecipientTrial:
                 "receipt_matrix": {camera: [sorted(_NAMES[key.recipient] for key in actual if key.event_id == event)
                                             for event in self.seen[camera]] for camera in self.expected},
                 "accepted_open_before_finalization": sorted(early), "registered": len(self.fanout),
-                "received": len(actual), "suppressed": 1, "retried": 1,
-                "retry_dispatch_interval_ms": (self.dispatches[retried][1] - self.dispatches[retried][0]) / 1e6,
-                "retried_receipt_ms": (self.receipts[retried][0] - self.events[retried.event_id][2]) / 1e6,
+                "received": len(actual), "suppressed": suppressed, "retried": int(retried is not None),
+                "retry_dispatch_interval_ms": ((self.dispatches[retried][1] - self.dispatches[retried][0]) / 1e6
+                                               if retried is not None else None),
+                "retried_receipt_ms": ((self.receipts[retried][0] - self.events[retried.event_id][2]) / 1e6
+                                       if retried is not None else None),
                 "sampled_pending_peak": max(pending), "shared_process_rss_bytes": max(rss),
                 "shared_process_threads": max(threads), "db_integrity_checks": len(paths)}
 

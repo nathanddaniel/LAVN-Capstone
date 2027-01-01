@@ -9,6 +9,12 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2026-12-31 — Verify authorized browser notification presentation
+
+- **Implementation.** Added a read-only durable inbox snapshot in `experiments/event_recipients.py`. The disposable HTTP and panel fixtures use isolated recipient sessions, bounded polling, fresh authorization before presentation and generation checks for obsolete responses. DevTools and the two-camera fixture independently verify rendered rows.
+- **Evidence.** The final loopback passed in 101.856 s. All five expected notifications were visible within 797 ms of confirmation. Both cameras had an authorized presentation while an event was open and before its first finalized MP4. The focused cases measured 672 ms grant-revocation removal and 15 ms in-flight invalidation removal. An initial loopback reproduced duplicate row additions after temporary loss of service. The panel now scrubs and reuses anonymous rows on authorized recovery, and the original duplicate check passed on rerun.
+- **Verification.** BN-1 through BN-10 pass for synthetic Windows feasibility toward SYS-6 / VT-7 and SEC-2 / VT-8. Focused notification HTTP and Chromium passed 9/9, and default Windows discovery passed 420 of 469 in 462.713 s with 49 declared skips. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3d-increment-3-authorized-browser-notification-presentation) records the matrices, stage timing, commands, limitations and cleanup. Formal verification and production application integration remain open.
+
 ### 2026-12-31 — Preserve notification work through authorization uncertainty
 
 - **Defect and correction.** Independent review downgraded Increment 2 to PARTIAL PASS after reproducing an accepted source notification whose committed expansion omitted a recipient during a policy exception. Updated `experiments/event_recipients.py` so only definitive denial excludes or suppresses. Unavailable or malformed policy evaluation uses the existing bounded retry budget and releases no protected content. Event-store schemas, canonical keys, production behavior and the policy against retroactive recipient additions remain intact.

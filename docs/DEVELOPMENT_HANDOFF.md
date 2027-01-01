@@ -1,6 +1,6 @@
 # LAVN — ELEC 490 Technical Development Handoff
 
-**Status.** P3 Phase 3D Increment 2A passes synthetic Windows feasibility after correcting the authorization failure that left Increment 2 at PARTIAL PASS. Increment 1 retains its PASS for atomic notification registration and bounded delivery to a local test sink. P3 Phase 3C Increment 9 retains its PASS for authorized sequential Chromium playback across one verified recording cut. Increment 8 retains its PASS for bounded logical clips and authorized unit retrieval. Increment 7 retains its PASS for single-span Chromium playback, Increment 6 for source-bound rendering, Increment 5 for authorized consumption, Increment 4 for bounded retrieval planning with explicit gaps, and Increment 3 for discrete read-only association. Increments 1 and 2 retain their PASS for bounded event confirmation, idempotent event persistence and explicit restart recovery. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production notification and playback architecture, model selection, formal verification and Raspberry Pi testing remain open.
+**Status.** P3 Phase 3D Increment 3 passes synthetic Windows feasibility for authorized browser notification presentation. Increment 2A retains its PASS for the authorization failure correction, and Increment 1 retains its PASS for atomic notification registration and bounded delivery to a local test sink. P3 Phase 3C Increment 9 retains its PASS for authorized sequential Chromium playback across one verified recording cut. Increment 8 retains its PASS for bounded logical clips and authorized unit retrieval. Increment 7 retains its PASS for single-span Chromium playback, Increment 6 for source-bound rendering, Increment 5 for authorized consumption, Increment 4 for bounded retrieval planning with explicit gaps, and Increment 3 for discrete read-only association. Increments 1 and 2 retain their PASS for bounded event confirmation, idempotent event persistence and explicit restart recovery. P3 Phase 3B Increments 3 and 4 retain their PASS, with NanoDet as the provisional experimental model. Increments 2 and 2A retain their PARTIAL PASS verdicts. The general detector default remains 320 × 180 gray8 at 5 fps. Production capture UTC stays unknown. RM-7 remains a PARTIAL PASS and production automatic retention is disabled. Production notification and playback architecture, model selection, formal verification and Raspberry Pi testing remain open.
 
 **Evidence.** Current behavior is based on the source and tests. The latest timing evidence uses generated media and disposable loopback archives. Earlier physical-camera, VLC, probe and loopback results are preserved below and in the [changelog](CHANGELOG.md). The [project blueprint](_ELEC490_Group1_ProjectBlueprint.pdf), especially §4 and appendix Tables 1 and 3–6, remains the requirements baseline.
 
@@ -74,6 +74,80 @@ Camera feeds reach two independent FFmpeg workers over RTSP/TCP. The workers pub
 **Deferred capabilities.** Production authentication and live and historical deployment, LAN access, production rolling retention, capture-UTC calibration, audio, inference, events, the integrated dashboard, and formal system verification remain open.
 
 ## 3. Implementation Checks and Historical Camera Testing
+
+### P3 Phase 3D Increment 3 authorized browser notification presentation
+
+**Traceability and scope.** SYS-6 / VT-7 uses the confirmed-event decision as the timing reference and expects the user to receive a notification within 30 seconds. SEC-2 / VT-8 concerns authentication and local privacy. This experiment observes a rendered in-app notification in a disposable, local Chromium session. Human acknowledgment, production authentication, production notification presentation, external delivery and formal verification remain open. [Approved project blueprint, PDF pages 13, 22 and 26](_ELEC490_Group1_ProjectBlueprint.pdf)
+
+**Read and session boundary.** The existing recipient service supplies a read-only snapshot of at most eight newest durable inbox receipts in row-ID order. It verifies the authenticated context, inbox binding, receipt bytes and canonical committed event, and uses the event's camera for the current camera and event decision. Explicit event or camera denials filter rows. Policy uncertainty produces a redacted unavailable response. A disabled or unknown recipient receives no protected data. The snapshot includes the canonical confirmation key and camera name. It never scans for backfill after filtering the page. Production history and retention remain open.
+
+The loopback harness reuses the bounded recording HTTP listener and origin checks and serves only the disposable notification routes. The trusted fixture exchanges a synthetic bearer grant for an opaque 180 s HttpOnly, SameSite=Strict cookie scoped to notification routes. A valid session maps to one recipient context and a non-authorizing view identifier. Requests supply no recipient, camera or notification selector. Historical and live privileges use independent contexts. Protected responses use no-store. The only browser persistence during the test is the browser-managed session cookie in its disposable profile.
+
+**Presentation and revocation.** A 600 ms polling loop stages an authorized read and makes a second current read for the same session view before changing the DOM. A single request lifetime spans the two sequential HTTP operations and is capped at one second. Errors clear content and use an 800 ms backoff. The browser discards obsolete generations and removes data when the active snapshot no longer permits it. Stable keys identify at most eight DOM items, and text uses `textContent`. Transport acceptance cannot become a notification because the server reads only the durable receipt table. The release boundary is the last current server snapshot before serialization. The controlled test revoked access while an authorized first response was staged and before the second authorization. Previously authorized bytes remain outside the server's control once released. Browser paint and network release can occur at different times. Timing uses the host monotonic clock for each independent visible DOM observation.
+
+The listener caps handlers at eight, permits one inbox operation per session, rejects foreign origins and closes the request socket at its one-second deadline. Protected payloads are capped at 8 KiB. The deadline bounds the socket and client wait. A synchronous callback that ignores it may retain its handler slot until it returns. Tests use bounded callbacks and account for shutdown.
+
+**Baseline and initial checks.** Work began on clean `4245d14`. Before editing, recipient and outbox suites passed 20/20 in 5.833 s and 14/14 in 3.967 s. The indexing gate passed in 4.696 s with 172.82 ms registration during the existing 150 ms held probe. The first HTTP draft unnecessarily created a recording catalog and failed fixture initialization in four cases. The notification listener now opens without a recording index. The first successful Chromium and HTTP run passed 7/7 in 12.757 s. It observed a 656 ms grant-revocation removal and a 16 ms session-invalidation removal in the controlled active-browser cases.
+
+The initial two-camera trial failed in 95.627 s because A's four displayed rows were added a second time during recovery. The panel now wipes the text and identity attributes and hides the list on temporary unavailability, preserving only anonymous empty rows that can be reused after a fresh authorized result. Explicit session invalidation and authentication denial discard the rows. The duplicate-presentation assertion was retained, and the focused recovery test verifies both the wiped state and row reuse. The expanded focused HTTP and Chromium suite passed 9/9 in 19.386 s with 672 ms and 15 ms observed removal in the grant and in-flight session cases.
+
+**Final live rerun.** The isolated two-camera run passed in 101.856 s. The independently predeclared active browser matrix was A for the four Camera 01 confirmations and B for the one Camera 02 confirmation. Every expected key was seen in a visible DOM row with the matching camera and exactly one row addition. Neither session presented the other camera's keys. Independent inbox inspection verified ten receipts. A and C received the four Camera 01 events, B and C received the Camera 02 event, and disabled D received none. The focused Chromium run separately verified the A, B, C and D matrix in four isolated sessions. An event-specific exclusion filtered C's denied event in the HTTP matrix. A transport-accepted notification without an inbox receipt stayed invisible in Chromium.
+
+| Active recipient | Expected camera confirmations | Observed visible confirmations | Confirmation-to-visible, by confirmation sequence |
+| --- | --- | --- | --- |
+| A | Camera 01 #1–#4 | Camera 01 #1–#4 | 797, 719, 578, 391 ms |
+| B | Camera 02 #1 | Camera 02 #1 | 703 ms |
+
+| Timing, same-run host monotonic observations | Samples | Minimum | Median | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| Confirmation to observed outbox registration | 5 | 0 ms | 0 ms | 31 ms |
+| Confirmation to observed recipient-work registration | 5 | 31 ms | 63 ms | 218 ms |
+| Confirmation to inbox receipt for the active sessions | 5 | 94 ms | 141 ms | 343 ms |
+| Confirmation to authorized final HTTP release | 5 | 313 ms | 672 ms | 735 ms |
+| Inbox receipt to first observed visible row | 5 | 297 ms | 484 ms | 656 ms |
+| Authorized HTTP release to first observed visible row | 5 | 31 ms | 62 ms | 93 ms |
+| Confirmation to first observed visible row | 5 | 391 ms | 703 ms | 797 ms |
+| Observed interval between successful poll starts | 291 | 609 ms | 625 ms | 797 ms |
+| HTTP handler entry to authorized response release | 586 | 0 ms | 0 ms | 47 ms |
+
+A 0 ms result indicates two observations in the same timer tick. The HTTP observation is the server release checkpoint. Chromium separately receives and validates the staged response and the fresh authorization response. In the controlled queued case Chromium held the staged bytes while the DOM stayed empty. The live DOM measurement uses host time after independent visibility inspection, so no browser clock is subtracted from a Python clock. There were no late or missing expected presentations. The largest successful response was 335 bytes across 586 responses and 588 inbox requests. A Chromium point sample found 12 processes and 765,759,488 aggregate resident bytes, which can count shared memory more than once.
+
+The unchanged detector gate admitted 50 frames per camera in 10 s. Each recorder had one launch and continued publishing and indexing. The fixture consumed 228 valid model results on Camera 01 and 226 valid results plus one scripted failure on Camera 02. At least one presentation per camera was observed while the event was open and before its first finalized MP4 existed. Strict decoding, authorized historical 206, unauthenticated 401, the reciprocal session-isolation checks, and integrity and foreign-key checks on seven fixture databases passed.
+
+**Windows regressions.** The final notification browser suite passed 9/9 in 19.386 s. Recipient delivery passed 20/20 in 6.555 s, notification outbox 14/14 in 4.221 s, confirmation 11/11 in 0.003 s, persistence 10/10 in 1.602 s, catalog 13/13 in 4.016 s, historical HTTP 14/14 in 8.122 s, the existing Chromium artifact suite 7/7 in 29.744 s and sequential playback 7/7 in 73.948 s. Default discovery passed 420 of 469 tests in 462.713 s with 49 declared skips. The skips comprise 44 opt-in cases and five platform or privilege cases. The unrun platform cases are **NOT VERIFIED**. The unchanged 150 ms catalog query budget interrupted the cooperative SQL test at 157.0 ms, and the full indexing gate registered live footage in 172.19 ms during the unchanged 150 ms held probe. These runs used Windows build 26300 with AMD Ryzen 5 7520U, Python 3.12.2, FFmpeg/FFprobe 9.1, MediaMTX 1.23.0, Chromium 159 and Node 24.22.0.
+
+The checkout passed Python and JavaScript syntax, whitespace, credential-pattern, scope and staging checks. Disposable browser observers and HTTP listeners stopped. Cleanup found no matching fixture roots, Chromium profiles, browser or driver instances, relay or native media processes.
+
+**Reproduction.** Use local FFmpeg, FFprobe, MediaMTX and Node on PATH and set `LAVN_TEST_BROWSER` to the installed Chromium executable. Run the browser-notification loopback separately from default discovery. Logs are in the local temporary `lavn-browser-notification` directory. The Chromium observer uses DevTools for test control and DOM inspection. Notification updates use same-origin HTTP.
+
+```powershell
+py -B -m unittest discover -s tests -p test_live_recording_index.py -k test_large_archive_yields_to_live_notifications_and_uses_bounded_work -v
+foreach ($suite in 'notification_browser','event_recipients','event_notifications','event_confirmation','event_persistence','recording_catalog','recording_http','event_browser','event_sequence') {
+    py -u -B -m unittest discover -s tests -p "test_$suite.py" -v
+}
+$env:LAVN_RUN_EVENT_CONFIRMATION = '1'
+$env:LAVN_RUN_BROWSER_NOTIFICATIONS = '1'
+py -u -B -m unittest discover -s tests -p test_event_loopback.py -k browser_notification_presentation -v
+Remove-Item Env:LAVN_RUN_EVENT_CONFIRMATION, Env:LAVN_RUN_BROWSER_NOTIFICATIONS
+py -u -B -m unittest discover -s tests -v
+```
+
+| Criterion | Windows synthetic evidence |
+| --- | --- |
+| BN-1 | **PASS.** Existing recipient and outbox suites passed. The only runtime integration is the read-only snapshot interface. The event store, outbox schemas, transport behavior and production files remain intact. |
+| BN-2 | **PASS.** Unauthenticated, invalid, expired and invalidated sessions receive no protected data. Genuine recording and notification cookies fail at the other service's access boundary. |
+| BN-3 | **PASS.** The HTTP and Chromium matrix proves camera, recipient and event isolation. Forged selectors fail closed. A disabled recipient and a denied event produced no visible disclosure. |
+| BN-4 | **PASS.** Real Chromium visibility and stable key checks matched separately verified inbox rows. Transport acceptance without a receipt produced an empty browser view. |
+| BN-5 | **PASS.** Repeated polling produced no duplicate additions. Recovery reused scrubbed rows, and a deliberately delayed former-session response could not restore old content. |
+| BN-6 | **PASS.** Revocation before the staged update's final check kept the key out of the DOM. Focused removal was observed at 672 ms for grant revocation and 15 ms for in-flight invalidation. |
+| BN-7 | **PASS.** Poll scheduling, handler and per-session concurrency, request timeout, response bytes, snapshot size and shutdown used explicit bounds. Blocked callback and malformed-size cases exercised those limits. |
+| BN-8 | **PASS.** All five expected active-browser presentations were independently visible within 797 ms of confirmation. Inbox receipt, release and presentation observations used the host monotonic clock. |
+| BN-9 | **PASS.** Both recorders and inference hosts advanced. Early notification presentation preceded finalization. Strict decode, SQLite verification and historical authorization passed. |
+| BN-10 | **PASS.** Focused, isolated live and full Windows regression passed with declared skips. Integrity, scope, syntax, socket closure and disposable cleanup checks passed. |
+
+**Scope and limitations.** Browser code and DevTools observers are disposable fixtures. Snapshot pressure can temporarily hide data, and the client keeps no production history. The two-second removal target applies to the controlled active browser. Browser suspension, human acknowledgment, external notifications and production session management remain open. Production capture UTC remains unknown. NET-2 stays at 5 ± 1 fps, RM-7 stays PARTIAL PASS, NanoDet and HLS remain provisional, and production automatic retention deletion stays disabled. Target deployment and the production playback architecture remain open.
+
+**Files and next step.** `experiments/event_recipients.py` adds the bounded read-only inbox interface. `tests/notification_http_fixture.py` and `tests/notification_panel.js` implement the disposable HTTP and browser boundaries. `tests/notification_browser_fixture.py`, `tests/notification_browser.mjs` and `tests/test_notification_browser.py` verify the focused cases. `tests/event_notification_browser_loopback.py`, `tests/event_recipient_loopback.py` and `tests/test_event_loopback.py` independently observe the live matrix. The overall verdict is **PASS for synthetic Windows feasibility**. The next reviewed step is a disposable local application-shell integration that exposes existing notification and historical views under a shared sign-in flow with separate resource grants.
 
 ### P3 Phase 3D Increment 2A authorization failure semantics correction
 
