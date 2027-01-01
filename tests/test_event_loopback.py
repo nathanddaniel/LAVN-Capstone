@@ -69,7 +69,8 @@ class EventLoopbackTests(unittest.TestCase):
     def test_browser_notification_presentation_while_both_recorders_run(self):
         self.run_confirmation_fixture(persist=True, recipients=True, browser_notifications=True)
 
-    def run_confirmation_fixture(self, *, persist, notify=False, recipients=False, browser_notifications=False):
+    def run_confirmation_fixture(self, *, persist, notify=False, recipients=False, browser_notifications=False,
+                                 application=False):
         first, second = cameras = detector.CAMERAS
         expected = {
             first: ["confirmed", "cleared", "confirmed", "source_invalidated",
@@ -454,12 +455,12 @@ class EventLoopbackTests(unittest.TestCase):
                                          faults.FFPROBE, on_publish=lambda item: indexer.notify(item))
         index = RecordingIndex(archive, camera_ids=cameras, ffprobe=faults.FFPROBE)
         indexer = LiveRecordingIndex(store, cameras)
-        browser_trial = None
+        browser_trial = application_trial = None
         if recipients:
             from event_recipient_loopback import RecipientTrial
 
             recipient_trial = RecipientTrial(self, self.root, event_path, run_id, cameras, archive, detector.psutil,
-                                             steady=browser_notifications)
+                                             steady=browser_notifications or application)
         if browser_notifications:
             from event_notification_browser_loopback import BrowserTrial
             from notification_browser_fixture import BROWSER_AVAILABLE
@@ -486,6 +487,12 @@ class EventLoopbackTests(unittest.TestCase):
             for tag, camera in enumerate(cameras, 1):
                 publishers[camera] = self.publisher(camera, tag, cleanup)
             self.wait(lambda: all(len(source.references) >= 15 for source in publishers.values()), "both publishers")
+            if application:
+                from application_loopback import ApplicationTrial
+
+                application_trial = ApplicationTrial(self, recipient_trial, detector.psutil, catalog=RecordingCatalog(
+                    archive, camera_ids=cameras), publishers=publishers)
+                application_trial.start(cleanup)
             with patch.object(subprocess, "Popen", track), ThreadPoolExecutor(2) as pool:
                 jobs = []
                 try:
@@ -498,6 +505,8 @@ class EventLoopbackTests(unittest.TestCase):
                         cleanup.callback(reader.close)
                         hosts[camera].start()
                         cleanup.callback(hosts[camera].close)
+                    if application_trial is not None:
+                        application_trial.warm()
                     self.wait(lambda: all(slot.snapshot()[3].get("admitted", 0) >= 15 for slot in slots.values()),
                               "both detector readers deliver distinct marked frames")
                     baseline = paced_window(10, False)
@@ -548,6 +557,10 @@ class EventLoopbackTests(unittest.TestCase):
                     notifications_report = verify_notifications() if notify else None
                     recipient_report = recipient_trial.verify(index.database_path) if recipient_trial is not None else None
                     browser_report = browser_trial.verify() if browser_trial is not None else None
+                    if application_trial is not None:
+                        application_trial.recovery(cleanup, readers, recorders)
+                    application_report = (application_trial.verify(archived, readers, recorders)
+                                          if application_trial is not None else None)
                     print(json.dumps({"per_camera": {
                         camera: {"transitions": expected[camera], "counts": {k: seen[camera, k]
                                  for k in ("positive", "negative", "failure")}, "indexed": len(archived[camera]),
@@ -559,6 +572,7 @@ class EventLoopbackTests(unittest.TestCase):
                         "notification": notifications_report,
                         "recipient": recipient_report,
                         "browser_notifications": browser_report,
+                        **({"application": application_report} if application else {}),
                         "historical_statuses": [401, 206]}), flush=True)
                 finally:
                     stop.set()

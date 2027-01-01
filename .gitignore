@@ -2,3 +2,6 @@
 .venv/
 __pycache__/
 recordings/
+/frontend/node_modules/
+/frontend/dist/
+/.lavn-npm-cache/

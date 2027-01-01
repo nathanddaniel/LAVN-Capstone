@@ -4,11 +4,11 @@ from contextlib import contextmanager
 import json
 from os import environ
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic, sleep
 
 from notification_http_fixture import COOKIE
@@ -52,14 +52,18 @@ class BrowserPages:
 
 
 @contextmanager
-def browser_pages():
+def browser_pages(*, loopback_media=False):
     with TemporaryDirectory(prefix="lavn-notification-browser-profile-") as profile:
+        media_options = [
+            "--no-proxy-server", "--disable-quic", "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--disable-features=MediaRouter,DialMediaRouteProvider,WebRtcHideLocalIpsWithMdns",
+        ] if loopback_media else []
         browser = subprocess.Popen([
             environ["LAVN_TEST_BROWSER"], "--headless=new", "--remote-debugging-port=0",
             f"--user-data-dir={profile}", "--no-first-run", "--disable-background-networking",
             "--disable-component-update", "--disable-sync", "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
-            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "about:blank",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", *media_options, "about:blank",
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             port_file = Path(profile) / "DevToolsActivePort"
@@ -73,11 +77,22 @@ def browser_pages():
             with subprocess.Popen(["node", str(script), port], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, text=True, encoding="utf8") as driver:
                 lines = Queue(2)
+                reader_stop = Event()
+
+                def offer(line):
+                    while not reader_stop.is_set():
+                        try:
+                            lines.put(line, timeout=.1)
+                            return True
+                        except Full:
+                            continue
+                    return False
 
                 def read():
                     while line := driver.stdout.readline(16384):
-                        lines.put(line.rstrip())
-                    lines.put(None)
+                        if not offer(line.rstrip()):
+                            return
+                    offer(None)
 
                 reader = Thread(target=read, name="fixture-chromium-observer")
                 reader.start()
@@ -87,6 +102,7 @@ def browser_pages():
                         raise RuntimeError("Chromium observer did not start")
                     yield pages
                 finally:
+                    reader_stop.set()
                     driver.stdin.close()
                     try:
                         driver.wait(timeout=3)

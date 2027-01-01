@@ -1,5 +1,6 @@
 // Interactive CDP observer for disposable notification pages.
 import { createInterface } from "node:readline";
+import { writeFile } from "node:fs/promises";
 
 const port = process.argv[2];
 const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
@@ -68,7 +69,7 @@ try {
         const page = {sessionId, origin: input.origin};
         pages.set(input.page, page);
         if (input.cookie) await cookie(page, input);
-        await send("Page.navigate", {url: input.origin + "/notifications"}, sessionId);
+        await send("Page.navigate", {url: input.origin + (input.path ?? "/notifications")}, sessionId);
         response = true;
       } else if (input.operation === "session") {
         const page = pages.get(input.page);
@@ -79,6 +80,18 @@ try {
       } else if (input.operation === "inspect") {
         response = Object.fromEntries(await Promise.all(input.pages.map(async name =>
           [name, await evaluate(pages.get(name), observation)])));
+      } else if (input.operation === "viewport") {
+        const {sessionId} = pages.get(input.page);
+        await send("Emulation.setDeviceMetricsOverride", {
+          width: input.width, height: input.height, deviceScaleFactor: 1, mobile: false,
+        }, sessionId);
+        await send("Emulation.setEmulatedMedia", {features: input.features ?? []}, sessionId);
+        response = true;
+      } else if (input.operation === "screenshot") {
+        const {sessionId} = pages.get(input.page);
+        const {data} = await send("Page.captureScreenshot", {format: "png", fromSurface: true}, sessionId);
+        await writeFile(input.path, Buffer.from(data, "base64"));
+        response = true;
       } else {
         throw Error("invalid command");
       }

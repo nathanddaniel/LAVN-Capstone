@@ -9,6 +9,18 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2027-01-01 — Correct application notification recovery and enforce synthetic timing
+
+- **Implementation.** Updated `frontend/src/main.tsx` and `frontend/src/api.ts` to scrub unavailable receipt rows, retain at most eight anonymous slots per mounted surface and restore only freshly authorized content. Receipt presentation distinguishes restored items from new receipts within the bounded window. Route and session changes invalidate obsolete work.
+- **Verification.** Added the React/Chromium recovery and stale-response coverage in `tests/test_application_notifications.py`. The retained recovery assertion reproduced row replacement on both surfaces before the correction and passed in the final six-test Chromium rerun. Updated `tests/application_loopback.py` and `tests/test_application_integration.py` to enforce the five-second SYS-5 / VT-9 and 30-second SYS-6 / VT-7 gates with exact diagnostics and deterministic negative cases. The isolated Windows trial passed in 113.279 s, with both feeds advancing at 594 ms and all five notices visible within 812 ms. Default discovery passed 434/484 in 465.766 s with 50 declared skips and zero failures. See the [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3e-increment-1a-application-integration-correctness-correction).
+- **Scope.** The legacy WHEP listener issue remains open. Formal verification, Raspberry Pi testing and the separate desktop feasibility increment remain pending.
+
+### 2027-01-01 — Integrate the LAVN application shell and authorized Live workspace
+
+- **Implementation.** Added the locked React frontend in `frontend/` and the loopback adapter in `experiments/application_http.py`. The adapter uses the shared recording scope and protected media delivery in `scripts/recording_http.py`. It binds synthetic sessions to independent live, recording, event, and recipient grants. Camera labels and zones are server-authorized data. Events, Playback, Cameras, and Settings remain route foundations.
+- **Evidence.** Added `tests/test_application_http.py`, `tests/test_application_integration.py`, and `tests/application_loopback.py`. Reused the marked publishers, recorder/indexer, scripted model host, recipient inbox, and Chromium fixture. The isolated HLS trial passed in 116.984 s. Both authorized feeds appeared within 765 ms of a warm Live route entry and five durable receipts appeared within 719 ms of confirmation. The trial verified source restart, grant revocation, exact recording discovery and an authorized 206 MP4 range. Focused application HTTP checks passed 6/6. Default Windows discovery passed 426/476 with zero failures and 50 declared skips in 465.767 s. Four synthetic screenshots and the build and test commands are linked from the [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3e-increment-1-integrated-application-shell-and-authorized-live-workspace).
+- **Traceability.** This is feasibility evidence for SYS-5 / VT-9, SYS-6 / VT-7, and SEC-2 / VT-8. NET-2 and recording-continuity checks retain their existing bounds. The separate legacy WHEP strict socket test failed. Tauri/WebView2 playback and formal verification remain open.
+
 ### 2026-12-31 — Verify authorized browser notification presentation
 
 - **Implementation.** Added a read-only durable inbox snapshot in `experiments/event_recipients.py`. The disposable HTTP and panel fixtures use isolated recipient sessions, bounded polling, fresh authorization before presentation and generation checks for obsolete responses. DevTools and the two-camera fixture independently verify rendered rows.

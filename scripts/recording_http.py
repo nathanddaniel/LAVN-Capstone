@@ -138,21 +138,13 @@ def _disconnect(connection):
         pass
 
 
-class RecordingHTTPServer(ThreadingHTTPServer):
-    """Development adapter. The host supplies the catalog, grants, and token."""
+class RecordingScope:
+    """Bounded catalog discovery for one trusted set of recording grants."""
 
-    request_queue_size = MAX_REQUESTS
-    daemon_threads = False
-
-    def __init__(self, recording_catalog, grant, token, *, port=0, request_timeout=_REQUEST_TIMEOUT, live=None):
-        if (not isinstance(grant, DevelopmentGrant) or not isinstance(token, str)
-                or not _TOKEN.fullmatch(token) or not 0 < request_timeout <= _REQUEST_TIMEOUT):
-            raise ValueError("invalid local development settings")
+    def __init__(self, recording_catalog, grant):
         self.catalog = recording_catalog
         self.grant = DevelopmentGrant(frozenset(grant.cameras), frozenset(grant.recordings))
         self.camera_ids = tuple(sorted(self.grant.cameras | {identity.camera_id for identity in self.grant.recordings}))
-        if not self.camera_ids:
-            raise ValueError("at least one camera or recording grant is required")
         for camera in self.camera_ids:
             self.catalog._check_camera(camera)
         self.restricted = {
@@ -168,35 +160,6 @@ class RecordingHTTPServer(ThreadingHTTPServer):
             self.restricted_sessions[camera] = sessions
         self._restricted_session_ids = {camera: tuple(sessions) for camera, sessions in self.restricted_sessions.items()}
         self._cursor_key = token_bytes(32)
-        self._login_token = token
-        self._session_token = token_urlsafe(32)
-        self._context = object()
-        self._request_slots = BoundedSemaphore(MAX_REQUESTS)
-        self._request_timeout = request_timeout
-        self.media = media.RecordingMediaAccess(recording_catalog, authorize=self._authorize)
-        assets = Path(__file__).with_name("recording_http_ui")
-        self.assets = {"/": ("text/html; charset=utf-8", (assets / "index.html").read_bytes()),
-                       "/playback.js": ("text/javascript; charset=utf-8", (assets / "playback.js").read_bytes())}
-        self.live = live
-        if live is not None:
-            for camera in live.cameras:
-                self.catalog._check_camera(camera)
-            experiment = Path(__file__).resolve().parents[1] / "experiments"
-            authorized = experiment / "authorized_live"
-            self.assets.update({
-                "/live": ("text/html; charset=utf-8", (authorized / "index.html").read_bytes()),
-                "/live-auth.js": ("text/javascript; charset=utf-8", (authorized / "auth.js").read_bytes()),
-                "/live-player.js": ("text/javascript; charset=utf-8",
-                                    (experiment / "live_hls" / "viewer.js").read_bytes()),
-                "/live-runtime.js": ("text/javascript; charset=utf-8", live.runtime()),
-            })
-        super().__init__((LOOPBACK, port), _Handler)
-        self.origin = f"http://{LOOPBACK}:{self.server_port}"
-
-    def _authorize(self, context, identity, operation):
-        if context is self._context and operation == "read_recording" and self.grant.permits(identity):
-            return media.AuthorizationDecision.ALLOW
-        return media.AuthorizationDecision.DENY
 
     def encode_cursor(self, scope, position):
         payload = json.dumps([scope, position], separators=(",", ":")).encode("ascii")
@@ -239,6 +202,53 @@ class RecordingHTTPServer(ThreadingHTTPServer):
             if present or member == len(identities):
                 group, member = group + 1, 0
         return items, [group, member] if group < len(sessions) else None
+
+
+class RecordingHTTPServer(ThreadingHTTPServer, RecordingScope):
+    """Development adapter. The host supplies the catalog, grants, and token."""
+
+    request_queue_size = MAX_REQUESTS
+    daemon_threads = False
+
+    def __init__(self, recording_catalog, grant, token, *, port=0, request_timeout=_REQUEST_TIMEOUT, live=None):
+        if (not isinstance(grant, DevelopmentGrant) or not isinstance(token, str)
+                or not _TOKEN.fullmatch(token) or not 0 < request_timeout <= _REQUEST_TIMEOUT):
+            raise ValueError("invalid local development settings")
+        RecordingScope.__init__(self, recording_catalog, grant)
+        if not self.camera_ids:
+            raise ValueError("at least one camera or recording grant is required")
+        self._login_token = token
+        self._session_token = token_urlsafe(32)
+        self._context = object()
+        self.media = media.RecordingMediaAccess(recording_catalog, authorize=self._authorize)
+        assets = Path(__file__).with_name("recording_http_ui")
+        self.assets = {"/": ("text/html; charset=utf-8", (assets / "index.html").read_bytes()),
+                       "/playback.js": ("text/javascript; charset=utf-8", (assets / "playback.js").read_bytes())}
+        self.live = live
+        if live is not None:
+            for camera in live.cameras:
+                self.catalog._check_camera(camera)
+            experiment = Path(__file__).resolve().parents[1] / "experiments"
+            authorized = experiment / "authorized_live"
+            self.assets.update({
+                "/live": ("text/html; charset=utf-8", (authorized / "index.html").read_bytes()),
+                "/live-auth.js": ("text/javascript; charset=utf-8", (authorized / "auth.js").read_bytes()),
+                "/live-player.js": ("text/javascript; charset=utf-8",
+                                    (experiment / "live_hls" / "viewer.js").read_bytes()),
+                "/live-runtime.js": ("text/javascript; charset=utf-8", live.runtime()),
+            })
+        self._bind_loopback(_Handler, port, request_timeout)
+
+    def _bind_loopback(self, handler, port, request_timeout):
+        self._request_slots = BoundedSemaphore(MAX_REQUESTS)
+        self._request_timeout = request_timeout
+        ThreadingHTTPServer.__init__(self, (LOOPBACK, port), handler)
+        self.origin = f"http://{LOOPBACK}:{self.server_port}"
+
+    def _authorize(self, context, identity, operation):
+        if context is self._context and operation == "read_recording" and self.grant.permits(identity):
+            return media.AuthorizationDecision.ALLOW
+        return media.AuthorizationDecision.DENY
 
     def process_request(self, request, client_address):
         if not self._request_slots.acquire(blocking=False):
@@ -311,11 +321,14 @@ class _Handler(BaseHTTPRequestHandler):
             ("Content-Type", kind), ("Content-Length", str(size)), ("Cache-Control", "no-store"),
             ("Connection", "close"), ("X-Content-Type-Options", "nosniff"),
             ("Cross-Origin-Resource-Policy", "same-origin"), ("Referrer-Policy", "no-referrer"),
-            ("Content-Security-Policy", _CSP.format(media=" blob:" if live_page else "")),
+            ("Content-Security-Policy", self._content_policy(live_page)),
             *extra,
         ):
             self.send_header(name, value)
         self.end_headers()
+
+    def _content_policy(self, live_page):
+        return _CSP.format(media=" blob:" if live_page else "")
 
     def _json(self, status, value, extra=()):
         data = json.dumps(value, separators=(",", ":")).encode("ascii")
@@ -359,20 +372,24 @@ class _Handler(BaseHTTPRequestHandler):
             raise _ResponseError(401, "authentication_required")
         return self.server._context
 
-    def _list(self, operation, camera, query, session_id=None):
-        if camera not in self.server.camera_ids:
+    def _recording_scope(self, context):
+        return self.server
+
+    def _list(self, operation, camera, query, context, session_id=None):
+        recordings = self._recording_scope(context)
+        if camera not in recordings.camera_ids:
             raise _ResponseError(403, "access_denied")
-        whole_camera = camera in self.server.grant.cameras
+        whole_camera = camera in recordings.grant.cameras
         if session_id is not None:
             try:
                 RecordingSession(camera, session_id)
             except ValueError:
                 raise _ResponseError(400, "invalid_identity") from None
-            if not whole_camera and session_id not in self.server.restricted_sessions[camera]:
+            if not whole_camera and session_id not in recordings.restricted_sessions[camera]:
                 raise _ResponseError(403, "access_denied")
         limit, cursor = _page_parameters(query)
         scope = [operation, camera, session_id, whole_camera]
-        position = self.server.decode_cursor(scope, cursor)
+        position = recordings.decode_cursor(scope, cursor)
         if whole_camera:
             options = catalog.PageRequest(limit, position)
             if operation == "sessions":
@@ -383,22 +400,24 @@ class _Handler(BaseHTTPRequestHandler):
                 page = self.server.catalog.list_recordings(camera, page=options)
             entries, continuation = page.items, page.next_cursor
         elif operation == "sessions":
-            entries, continuation = self.server.restricted_session_page(camera, limit, position)
+            entries, continuation = recordings.restricted_session_page(camera, limit, position)
         else:
-            allowed = (self.server.restricted[camera] if session_id is None
-                       else self.server.restricted_sessions[camera][session_id])
+            allowed = (recordings.restricted[camera] if session_id is None
+                       else recordings.restricted_sessions[camera][session_id])
             start = position if position is not None else 0
             end = start + limit
             entries = (self.server.catalog.get_recording(identity).entry for identity in allowed[start:end])
             continuation = end if end < len(allowed) else None
-        next_cursor = None if continuation is None else self.server.encode_cursor(scope, continuation)
+        next_cursor = None if continuation is None else recordings.encode_cursor(scope, continuation)
         serialize = _public_session if operation == "sessions" else _public_entry
-        self._json(200, {"items": [serialize(item) for item in entries if item is not None],
-                         "next_cursor": next_cursor})
+        items = [serialize(item) for item in entries if item is not None]
+        if self._recording_scope(context) is not recordings:
+            raise _ResponseError(403, "access_denied")
+        self._json(200, {"items": items, "next_cursor": next_cursor})
 
     def _deliver(self, parts, context):
         camera, session, sequence = parts
-        if camera not in self.server.camera_ids:
+        if camera not in self._recording_scope(context).camera_ids:
             raise _ResponseError(403, "access_denied")
         if not _DECIMAL.fullmatch(sequence):
             raise _ResponseError(400, "invalid_identity")
@@ -414,6 +433,7 @@ class _Handler(BaseHTTPRequestHandler):
                 extra.append(("Content-Range", f"bytes {start}-{end - 1}/{size}"))
             stream.seek(start)
             opened._check_open_snapshot()
+            self._require_recording_grant(context, identity)
             self._headers(206 if partial else 200, "video/mp4", end - start, extra)
             if self.command == "GET":
                 remaining = end - start
@@ -422,8 +442,15 @@ class _Handler(BaseHTTPRequestHandler):
                     if not chunk:
                         raise media.RecordingChanged("recording changed during delivery")
                     opened._check_open_snapshot()
+                    self._require_recording_grant(context, identity)
                     self._write(chunk)
                     remaining -= len(chunk)
+
+    def _require_recording_grant(self, context, identity):
+        pass  # The fixed development grant was checked by managed media access.
+
+    def _live_cameras(self, context):
+        return sorted(camera for camera in self.server.live.cameras if self.server.grant.permits_live(camera))
 
     def _live(self, parts, target, context):
         if self.server.live is None:
@@ -432,9 +459,7 @@ class _Handler(BaseHTTPRequestHandler):
         if raw != self.path or not raw.isascii() or "#" in raw or raw.endswith("?"):
             raise _ResponseError(400, "invalid_live_request")
         if len(parts) == 3 and not target.query:
-            cameras = sorted(camera for camera in self.server.live.cameras
-                             if self.server.grant.permits_live(camera))
-            return self._json(200, {"cameras": cameras})
+            return self._json(200, {"cameras": self._live_cameras(context)})
         if len(parts) != 5 or not _LIVE_CAMERA.fullmatch(parts[3]):
             raise _ResponseError(400, "invalid_live_request")
         camera, resource = parts[3:]
@@ -476,12 +501,12 @@ class _Handler(BaseHTTPRequestHandler):
         context = self._authenticated_context()
         parts = target.path.split("/")
         if target.path == "/api/cameras" and not target.query:
-            self._json(200, {"cameras": self.server.camera_ids})
+            self._json(200, {"cameras": self._recording_scope(context).camera_ids})
         elif len(parts) == 5 and parts[1:3] == ["api", "cameras"] and parts[4] in ("recordings", "sessions"):
-            self._list(parts[4], parts[3], target.query)
+            self._list(parts[4], parts[3], target.query, context)
         elif (len(parts) == 7 and parts[1:3] == ["api", "cameras"] and parts[4] == "sessions"
               and parts[6] == "segments"):
-            self._list("segments", parts[3], target.query, session_id=parts[5])
+            self._list("segments", parts[3], target.query, context, session_id=parts[5])
         elif len(parts) == 6 and parts[1:3] == ["api", "media"] and not target.query:
             self._deliver(parts[3:], context)
         elif parts[1:3] == ["api", "live"]:

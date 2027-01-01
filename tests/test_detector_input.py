@@ -467,19 +467,23 @@ class Resources:
                      and faults.FFMPEG and faults.FFPROBE and faults.MEDIAMTX,
                      "set LAVN_RUN_DETECTOR_INPUT=1 with FFmpeg, FFprobe and MediaMTX")
 class DetectorInputLiveTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, with_hls=False):
         temporary = TemporaryDirectory(prefix="lavn-detector-rtsp-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.deadline = monotonic() + 260
-        with socket.socket() as port:
+        with socket.socket() as port, socket.socket() as hls_port:
             port.bind(("127.0.0.1", 0))
             self.port = port.getsockname()[1]
+            hls_port.bind(("127.0.0.1", 0))
+            self.hls_port = hls_port.getsockname()[1]
         self.secrets = {role: token_urlsafe(24)
                         for role in ("publisher", "recorder", "unused-hls", *CAMERAS)}
-        config = relay_config(self.port, 0, CAMERAS, publisher=self.secrets["publisher"],
+        config = relay_config(self.port, self.hls_port if with_hls else 0, CAMERAS, publisher=self.secrets["publisher"],
                               recorder=self.secrets["recorder"], hls=self.secrets["unused-hls"])
-        original, paths = config.replace("hls: yes", "hls: no").split("paths:\n", 1)
+        if not with_hls:
+            config = config.replace("hls: yes", "hls: no")
+        original, paths = config.split("paths:\n", 1)
         grants = "".join(f'  - user: fixture-{camera}\n    pass: "{self.secrets[camera]}"\n'
                          f'    ips: [127.0.0.1]\n    permissions:\n      - action: read\n        path: {camera}\n'
                          for camera in CAMERAS)
