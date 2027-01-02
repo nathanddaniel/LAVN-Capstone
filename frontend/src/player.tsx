@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Aperture, CameraOff, LoaderCircle } from "lucide-react";
+import { readLiveGeneration, RequestError, startPolling } from "./api";
 
 type State = "Loading" | "Buffering" | "Live" | "Reconnecting" | "Offline" | "Access denied" | "Playback unavailable";
 type Metrics = { width: number; height: number; fps: number | null };
@@ -11,7 +12,7 @@ type HlsPlayer = {
   destroy: () => void;
 };
 type HlsRuntime = {
-  new (config: Record<string, boolean | number>): HlsPlayer;
+  new (config: Record<string, boolean | number | ((xhr: XMLHttpRequest, url: string) => void)>): HlsPlayer;
   isSupported: () => boolean;
   Events: { ERROR: string };
 };
@@ -39,11 +40,13 @@ type Attempt = {
   callback?: number;
   watchdog?: number;
   sample?: { now: number; frames: number };
-  hasFrame: boolean;
+  lastFrame?: VideoFrameCallbackMetadata;
+  waitVersion: number;
+  needsProof: boolean;
 };
 
-export function CameraPlayer({ camera, label, onAuthenticationLost }: {
-  camera: string; label: string; onAuthenticationLost: () => void;
+export function CameraPlayer({ camera, label, view, onAuthenticationLost }: {
+  camera: string; label: string; view: string; onAuthenticationLost: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [state, setState] = useState<State>("Loading");
@@ -54,8 +57,11 @@ export function CameraPlayer({ camera, label, onAuthenticationLost }: {
     if (!video) return;
     let stopped = false;
     let attempt: Attempt | undefined;
-    let retryTimer: number | undefined;
+    let generation: string | undefined;
     let failures = 0;
+    let retryAfter = 0;
+    let blockedRuntime = false;
+    let denied = false;
 
     function release() {
       const current = attempt;
@@ -71,23 +77,15 @@ export function CameraPlayer({ camera, label, onAuthenticationLost }: {
       video.load();
     }
 
-    function stop() {
-      stopped = true;
-      window.clearTimeout(retryTimer);
-      release();
+    function conceal(state: State) {
+      setMetrics(undefined);
+      setState(state);
     }
 
-    async function start() {
-      if (stopped || !video) return;
-      let Hls: HlsRuntime;
-      try {
-        Hls = await loadRuntime();
-      } catch {
-        if (!stopped) setState("Playback unavailable");
-        return;
-      }
-      if (stopped) return;
+    function start(Hls: HlsRuntime, admittedGeneration: string) {
+      if (!video) return;
       if (!Hls.isSupported() || !video.requestVideoFrameCallback) {
+        blockedRuntime = true;
         setState("Playback unavailable");
         return;
       }
@@ -95,21 +93,20 @@ export function CameraPlayer({ camera, label, onAuthenticationLost }: {
       const player = new Hls({
         lowLatencyMode: true, liveSyncDuration: 1.5, liveMaxLatencyDuration: 4,
         maxLiveSyncPlaybackRate: 1.05, maxBufferLength: 3, backBufferLength: 0, enableWorker: false,
+        xhrSetup(xhr, url) {
+          xhr.open("GET", url, true);
+          xhr.setRequestHeader("X-Application-View", view);
+        },
       });
-      const current: Attempt = { player, hasFrame: false };
+      const current: Attempt = { player, waitVersion: 0, needsProof: false };
       attempt = current;
 
       function retry() {
         if (stopped || attempt !== current) return;
         release();
-        setMetrics(undefined);
         failures++;
-        if (failures >= 10) {
-          setState("Offline");
-          return;
-        }
-        setState("Reconnecting");
-        retryTimer = window.setTimeout(start, Math.min(150 * failures, 1200));
+        retryAfter = performance.now() + Math.min(150 * failures, 1200);
+        conceal(failures >= 10 ? "Offline" : "Reconnecting");
       }
 
       function arm(milliseconds: number) {
@@ -120,16 +117,21 @@ export function CameraPlayer({ camera, label, onAuthenticationLost }: {
       const media = video;
       function frame(now: number, data: VideoFrameCallbackMetadata) {
         if (stopped || attempt !== current) return;
-        failures = 0;
-        const sample = current.sample;
-        if (!sample || now - sample.now >= 1000) {
-          const fps = sample ? (data.presentedFrames - sample.frames) * 1000 / (now - sample.now) : null;
-          setMetrics({ width: media.videoWidth, height: media.videoHeight, fps });
-          current.sample = { now, frames: data.presentedFrames };
+        if (!current.needsProof) {
+          const previous = current.lastFrame;
+          current.lastFrame = data;
+          if (previous && data.mediaTime > previous.mediaTime && data.presentedFrames > previous.presentedFrames) {
+            failures = 0;
+            const sample = current.sample;
+            if (!sample || now - sample.now >= 1000) {
+              const fps = sample ? (data.presentedFrames - sample.frames) * 1000 / (now - sample.now) : null;
+              setMetrics({ width: media.videoWidth, height: media.videoHeight, fps });
+              current.sample = { now, frames: data.presentedFrames };
+            }
+            setState("Live");
+            arm(2000);
+          }
         }
-        current.hasFrame = true;
-        setState("Live");
-        arm(2000);
         current.callback = media.requestVideoFrameCallback(frame);
       }
 
@@ -137,36 +139,89 @@ export function CameraPlayer({ camera, label, onAuthenticationLost }: {
         if (attempt !== current) return;
         const code = error.response?.code ?? error.networkDetails?.status;
         if (code === 401 || code === 403) {
+          denied = true;
           release();
-          setMetrics(undefined);
-          setState("Access denied");
+          conceal("Access denied");
           if (code === 401) onAuthenticationLost();
-        } else if (error.fatal) retry();
+        } else if (code === 409 || error.fatal) retry();
       });
       current.callback = video.requestVideoFrameCallback(frame);
-      player.loadSource("/api/live/" + encodeURIComponent(camera) + "/index.m3u8");
+      player.loadSource("/api/live/" + encodeURIComponent(camera) + "/index.m3u8?generation=" + admittedGeneration);
       player.attachMedia(video);
       arm(7000);
     }
 
     function waiting() {
-      if (!attempt?.hasFrame) return;
+      if (!attempt?.lastFrame) return;
+      attempt.waitVersion++;
+      attempt.needsProof = true;
+      attempt.lastFrame = undefined;
       attempt.sample = undefined;
-      setMetrics(undefined);
-      setState("Buffering");
+      conceal("Buffering");
     }
 
-    setState("Loading");
-    setMetrics(undefined);
+    conceal("Loading");
+    const stopPolling = startPolling(async signal => {
+      if (stopped || denied || blockedRuntime) return false;
+      const pending = attempt;
+      const waitVersion = pending?.waitVersion;
+      let current: string;
+      try {
+        current = await readLiveGeneration(camera, signal, view);
+        signal.throwIfAborted();
+      } catch (error) {
+        if (stopped || denied) return false;
+        const status = error instanceof RequestError ? error.status : undefined;
+        release();
+        generation = undefined;
+        denied = status === 401 || status === 403;
+        conceal(denied ? "Access denied" : "Reconnecting");
+        if (status === 401) onAuthenticationLost();
+        return false;
+      }
+      if (stopped || denied) return false;
+      if (current !== generation) {
+        if (attempt) {
+          release();
+          conceal("Reconnecting");
+        }
+        generation = current;
+        failures = 0;
+        retryAfter = 0;
+      }
+      // A reply to a read started before a buffering transition cannot clear it.
+      if (pending && pending === attempt && waitVersion === pending.waitVersion) {
+        pending.needsProof = false;
+      }
+      if (!attempt && failures < 10 && performance.now() >= retryAfter) {
+        let hls: HlsRuntime;
+        try {
+          hls = await loadRuntime();
+        } catch {
+          if (!stopped && !denied) {
+            blockedRuntime = true;
+            conceal("Playback unavailable");
+          }
+          return false;
+        }
+        if (stopped || signal.aborted || denied) return false;
+        start(hls, current);
+      }
+      return true;
+    });
+    function stop() {
+      stopped = true;
+      stopPolling();
+      release();
+    }
     video.addEventListener("waiting", waiting);
     window.addEventListener("pagehide", stop);
-    void start();
     return () => {
       stop();
       video.removeEventListener("waiting", waiting);
       window.removeEventListener("pagehide", stop);
     };
-  }, [camera, restart, onAuthenticationLost]);
+  }, [camera, view, restart, onAuthenticationLost]);
 
   const transient = state === "Loading" || state === "Buffering" || state === "Reconnecting";
   return <>

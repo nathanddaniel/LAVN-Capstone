@@ -159,6 +159,8 @@ class ApplicationServer(http.RecordingHTTPServer):
 
 
 class _Handler(http._Handler):
+    require_live_generation = True
+
     def _content_policy(self, live_page):
         policy = super()._content_policy(live_page)
         if live_page:

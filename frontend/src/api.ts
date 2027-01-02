@@ -57,6 +57,15 @@ export async function readInventory(signal: AbortSignal, view: string): Promise<
   return current;
 }
 
+export async function readLiveGeneration(camera: string, signal: AbortSignal, view: string) {
+  const value = await request<{ generation: unknown }>(
+    "/api/live/" + encodeURIComponent(camera) + "/generation", signal, withView(view));
+  if (typeof value.generation !== "string" || !/^[0-9a-f]{32}$/.test(value.generation)) {
+    throw new RequestError(503);
+  }
+  return value.generation;
+}
+
 export function startPolling(run: (signal: AbortSignal) => Promise<boolean>) {
   let stopped = false;
   let next: number | undefined;

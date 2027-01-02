@@ -303,7 +303,7 @@ function Workspace({ view, invalidate, signOut }: { view: string; invalidate: ()
         </div>
       </header>
       <Routes>
-        <Route path="/live" element={<LiveWorkspace inventory={inventory} inbox={inbox} invalidate={invalidate} />} />
+        <Route path="/live" element={<LiveWorkspace view={view} inventory={inventory} inbox={inbox} invalidate={invalidate} />} />
         <Route path="/events" element={<RouteFoundation title="Event history is unavailable" detail="Use Notifications to view your recent authorized receipts." />} />
         <Route path="/playback" element={<RouteFoundation title="Playback workspace is unavailable" detail="The recording catalog and historical media are available through the local adapter for authorized fixture sessions." />} />
         <Route path="/cameras" element={<RouteFoundation title="Camera management is unavailable" detail="View the cameras available to your session in Live." />} />
@@ -320,8 +320,8 @@ function RouteFoundation({ title, detail }: { title: string; detail?: string }) 
   </section>;
 }
 
-function LiveWorkspace({ inventory, inbox, invalidate }: {
-  inventory: PollState<Inventory>; inbox: PollState<Notice[]>; invalidate: () => void;
+function LiveWorkspace({ view, inventory, inbox, invalidate }: {
+  view: string; inventory: PollState<Inventory>; inbox: PollState<Notice[]>; invalidate: () => void;
 }) {
   const [zone, setZone] = useState("All zones");
   const [selected, setSelected] = useState<string>();
@@ -360,7 +360,7 @@ function LiveWorkspace({ inventory, inbox, invalidate }: {
             </div>}
         </div>
         {current && shown.length > 0 ? <div className={"camera-grid" + (focused ? " camera-focused" : "")}>
-          {shown.map(id => <CameraCard key={id} id={id} focus={focused ? undefined : () => setSelected(id)}
+          {shown.map(id => <CameraCard key={id} id={id} view={view} focus={focused ? undefined : () => setSelected(id)}
             presentation={current.labels[id]} playback={current.playback.includes(id)}
             invalidate={invalidate} />)}
         </div> : <div className="route-state smoked" role="status">
@@ -385,8 +385,8 @@ function LiveWorkspace({ inventory, inbox, invalidate }: {
   </>;
 }
 
-function CameraCard({ id, focus, invalidate, playback, presentation }: {
-  id: string; focus?: () => void; invalidate: () => void; playback: boolean; presentation: CameraLabel;
+function CameraCard({ id, view, focus, invalidate, playback, presentation }: {
+  id: string; view: string; focus?: () => void; invalidate: () => void; playback: boolean; presentation: CameraLabel;
 }) {
   const { label, zone } = presentation;
   return <article className="camera-card smoked" data-camera-card={id}>
@@ -396,7 +396,7 @@ function CameraCard({ id, focus, invalidate, playback, presentation }: {
       </div>
       {focus && <button className="icon-button" onClick={focus} aria-label={"Focus " + label}><Maximize2 size={17} /></button>}
     </div>
-    <CameraPlayer camera={id} label={label} onAuthenticationLost={invalidate} />
+    <CameraPlayer camera={id} label={label} view={view} onAuthenticationLost={invalidate} />
     <div className="card-footer"><span><Radio size={14} /> Recording status unavailable</span>
       {playback && <Link to="/playback" className="text-link"
         aria-label={"Playback workspace for " + label}>Playback <ArrowUpRight size={13} /></Link>}

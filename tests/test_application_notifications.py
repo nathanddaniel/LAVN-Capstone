@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 import json
 import sqlite3
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -22,8 +23,12 @@ SURFACES = (".recent", ".notification-dialog")
 
 @unittest.skipUnless(browser.BROWSER_AVAILABLE, "set LAVN_TEST_BROWSER and build the React frontend")
 class ApplicationNotifications(InboxFixture, unittest.TestCase):
+    @staticmethod
+    def open_pages(_origin):
+        return browser.browser_pages()
+
     @contextmanager
-    def workspace(self, *, panel=True):
+    def workspace(self, *, panel=True, clock=monotonic):
         self.assertTrue((DIST / "index.html").is_file(), "build the React frontend first")
         archive = media_fixture.RecordingMediaTests()
         archive.setUp()
@@ -31,7 +36,8 @@ class ApplicationNotifications(InboxFixture, unittest.TestCase):
         principals = {"both": Principal(event_cameras=BOTH, recipient=self.contexts[C]),
                       "second": Principal(event_cameras=BOTH, recipient=self.contexts[B])}
         catalog = RecordingCatalog(archive.root, camera_ids=tuple(sorted(BOTH)))
-        with serve_application(catalog, RelayFixture(), self.pipeline, principals) as server, browser.browser_pages() as pages:
+        with serve_application(catalog, RelayFixture(), self.pipeline, principals, clock=clock) as server, \
+                self.open_pages(server.origin) as pages:
             self.server, self.pages = server, pages
             pages.call("open", page="app", origin=server.origin, path="/live")
             self.login("both")

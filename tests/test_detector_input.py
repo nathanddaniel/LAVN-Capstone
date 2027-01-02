@@ -467,20 +467,24 @@ class Resources:
                      and faults.FFMPEG and faults.FFPROBE and faults.MEDIAMTX,
                      "set LAVN_RUN_DETECTOR_INPUT=1 with FFmpeg, FFprobe and MediaMTX")
 class DetectorInputLiveTests(unittest.TestCase):
-    def setUp(self, *, with_hls=False):
+    def setUp(self, *, with_hls=False, source_generations=False):
         temporary = TemporaryDirectory(prefix="lavn-detector-rtsp-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.deadline = monotonic() + 260
-        with socket.socket() as port, socket.socket() as hls_port:
+        self.control = None
+        with socket.socket() as port, socket.socket() as hls_port, socket.socket() as control_port:
             port.bind(("127.0.0.1", 0))
             self.port = port.getsockname()[1]
             hls_port.bind(("127.0.0.1", 0))
             self.hls_port = hls_port.getsockname()[1]
+            if source_generations:
+                control_port.bind(("127.0.0.1", 0))
+                self.control = control_port.getsockname()[1], "fixture-source-control", token_urlsafe(24)
         self.secrets = {role: token_urlsafe(24)
                         for role in ("publisher", "recorder", "unused-hls", *CAMERAS)}
         config = relay_config(self.port, self.hls_port if with_hls else 0, CAMERAS, publisher=self.secrets["publisher"],
-                              recorder=self.secrets["recorder"], hls=self.secrets["unused-hls"])
+                              recorder=self.secrets["recorder"], hls=self.secrets["unused-hls"], control=self.control)
         if not with_hls:
             config = config.replace("hls: yes", "hls: no")
         original, paths = config.split("paths:\n", 1)

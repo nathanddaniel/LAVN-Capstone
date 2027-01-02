@@ -1,0 +1,16 @@
+[package]
+name = "lavn-desktop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = ["tauri/custom-protocol"]
+fixture-automation = []
+
+[build-dependencies]
+tauri-build = "=2.8.1"
+
+[dependencies]
+tauri = { version = "=2.13.1", default-features = false, features = ["wry"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }

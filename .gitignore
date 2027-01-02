@@ -5,3 +5,6 @@ recordings/
 /frontend/node_modules/
 /frontend/dist/
 /.lavn-npm-cache/
+/.lavn-desktop-toolchain/
+/desktop/target/
+/desktop/gen/

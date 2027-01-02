@@ -4,18 +4,18 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-import subprocess
 from threading import Event, Lock, Thread
 from time import monotonic, monotonic_ns, sleep
 
 from event_recipient_loopback import _A, _B, _C
 from experiments.application_http import Principal, serve_application
+from experiments.event_recipients import DeliveryKey
 from live_hls import LiveHLS
 from notification_browser_fixture import browser_pages
 from recording_http import DevelopmentGrant
 from test_application_http import sign_in
 from test_recording_http import media_path, request
-from test_live_transport_comparison import nonlocal_bound, parse_sockets
+from fixture_sockets import SocketCollector, report_violations, summarize
 
 
 PAGE = "application"
@@ -186,7 +186,8 @@ class ApplicationTrial:
                               recipient=self.trial.contexts[_C])
         self.single = Principal(live=frozenset({self.cameras[0]}), event_cameras=frozenset({self.cameras[1]}),
                                 recipient=self.trial.contexts[_B])
-        self.live = LiveHLS(self.case.hls_port, "fixture-hls", self.case.secrets["unused-hls"], self.cameras)
+        self.live = LiveHLS(self.case.hls_port, "fixture-hls", self.case.secrets["unused-hls"], self.cameras,
+                            control=self.case.control)
         cleanup.callback(lambda: self.case.assertEqual(self.server.socket.fileno(), -1))
         started = monotonic()
         self.server = cleanup.enter_context(serve_application(self.catalog, self.live, self.trial.pipeline, {
@@ -196,14 +197,19 @@ class ApplicationTrial:
         }, camera_labels={self.cameras[0]: ("Front Door", "Entry"), self.cameras[1]: ("Driveway", "Driveway")}))
         self.timings["adapter_start_ms"] = round((monotonic() - started) * 1000)
         cleanup.callback(self.check_browser_shutdown)
-        self.pages = cleanup.enter_context(browser_pages(loopback_media=True))
+        native_pages = getattr(self.case, "open_desktop_pages", None)
+        self.pages = cleanup.enter_context(native_pages(self.server.origin) if native_pages
+                                           else browser_pages(loopback_media=True))
         self.browser = self.psutil.Process(self.pages.browser_pid)
         cleanup.callback(self._stop_observing)
         started = monotonic()
         self.open("/")
-        self.viewport(1440, 900)
+        if not native_pages:
+            self.viewport(1440, 900)
         self.expect(lambda: self.evaluate("Boolean(document.querySelector('#access-key:enabled'))"), "ready sign-in")
         self.timings["navigation_to_sign_in_ms"] = round((monotonic() - started) * 1000)
+        if native_pages:
+            self.timings["native_process_to_sign_in_ms"] = round((monotonic() - self.pages.native.started) * 1000)
         started_ns = monotonic_ns()
         self.submit("both")
         self.expect(lambda: self.evaluate("Boolean(document.querySelector('.server-state')?.textContent.includes('active'))"),
@@ -226,7 +232,16 @@ class ApplicationTrial:
         print(json.dumps({"application_startup_ms": self.timings}), flush=True)
         with self.case.subTest(requirement="SYS-5 / VT-9"):
             enforce_timing("SYS-5 / VT-9", first | {"both_advancing": combined}, SYS5_LIMIT_NS)
-        self.case.assertTrue(self.evaluate(START_OBSERVING))
+        self.uses_notification_panel = (
+            hasattr(self.pages, "native") and self.evaluate("!document.querySelector('.recent').getClientRects().length")
+        )
+        if self.uses_notification_panel:
+            self.click('[aria-label="Notifications"]')
+            self.expect(lambda: self.evaluate("Boolean(document.querySelector('.notification-dialog'))"),
+                        "native notification panel")
+        observer_script = (START_OBSERVING.replace('".recent"', '".notification-dialog"')
+                           if self.uses_notification_panel else START_OBSERVING)
+        self.case.assertTrue(self.evaluate(observer_script))
         self.observer = Thread(target=self.observe, name="application-chromium-observer")
         self.observer.start()
 
@@ -243,19 +258,28 @@ class ApplicationTrial:
 
     def audit_sockets(self, readers, recorders):
         self.browser_processes = [self.browser, *self.browser.children(recursive=True)]
-        roles = {child.pid: "chromium" for child in self.browser_processes}
-        roles.update({source.process.pid: "publisher" for source in self.publishers.values()})
-        roles.update({reader.snapshot()[0]: "detector-reader" for reader in readers.values()})
-        roles.update({items[-1].pid: "recorder" for items in recorders.values()})
-        roles.update({os.getpid(): "application", self.case.relay.pid: "relay"})
-        output = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, check=True, timeout=10)
-        sockets = parse_sockets(output.stdout, roles)
-        self.case.assertFalse(nonlocal_bound(sockets))
-        self.case.assertFalse(any(row["state"] == "ESTABLISHED"
-                                   and (row["local"], row["remote"]) != ("loopback", "loopback")
-                                   for row in sockets))
+        collector = SocketCollector(self.psutil)
+        native = getattr(self.pages, "native", None)
+        collector.track(native.process if native else self.browser, "tauri" if native else "chromium",
+                        descendants="webview2" if native else "chromium-child")
+        collector.track(self.pages.driver, "cdp-observer")
+        for source in self.publishers.values():
+            collector.track(source.process, "publisher")
+        for reader in readers.values():
+            if pid := reader.snapshot()[0]:
+                collector.track(pid, "detector-reader")
+        for items in recorders.values():
+            collector.track(items[-1], "recorder")
+        collector.track(os.getpid(), "application", ports=(self.server.server_port,))
+        relay_ports = (self.case.port, self.case.hls_port)
+        if self.case.control:
+            relay_ports += (self.case.control[0],)
+        collector.track(self.case.relay, "relay", ports=relay_ports)
+        timestamp, records = collector.sample()
+        self.case.assertFalse(report_violations(timestamp, records, "application-audit"))
+        sockets = summarize(records)
         self.case.assertEqual(sum(row["count"] for row in sockets if row["state"] == "LISTENING"
-                                  and row["role"] == "relay"), 2)
+                                  and row["role"] == "relay"), 3 if self.case.control else 2)
         self.case.assertTrue(any(row["state"] == "LISTENING" and row["role"] == "application" for row in sockets))
         return sockets
 
@@ -286,6 +310,10 @@ class ApplicationTrial:
             self.errors.append(error)
 
     def recovery(self, cleanup, readers, recorders):
+        if self.uses_notification_panel:
+            expected = {event + ":confirmed" for event in self.trial.events}
+            self.expect(lambda: self.errors or expected <= self.observed.keys(), "native receipt presentations", 10)
+            self.click('[aria-label="Close notifications"]')
         target, peer = self.cameras
         self.wait_for_frames(monotonic_ns(), self.cameras)
         target_generation = readers[target].slot.snapshot()[1]
@@ -320,6 +348,9 @@ class ApplicationTrial:
         self.case.assertEqual(readers[peer].snapshot()[1]["launches"], peer_launches)
         self.case.assertIs(recorders[peer][-1], peer_recorder)
         self.case.assertIsNone(peer_recorder.poll())
+        with self.case.subTest(requirement="SG-3 / DT-8"):
+            self.case.assertEqual(self.recovery_buffer_samples, 0,
+                                  "previous-source Live observations after relaunch")
 
     def verify(self, archived, readers, recorders):
         targets = {event + ":confirmed": (camera, confirmed)
@@ -338,11 +369,15 @@ class ApplicationTrial:
         with self.case.subTest(requirement="SYS-6 / VT-7"):
             enforce_timing("SYS-6 / VT-7", elapsed_ns, SYS6_LIMIT_NS)
         present = {}
+        durable = {}
         for key, (camera, confirmed) in targets.items():
             actual, seen = self.observed[key]
             self.case.assertEqual(actual, camera)
             self.case.assertGreaterEqual(seen, confirmed)
             present.setdefault(camera, []).append(round((seen - confirmed) / 1_000_000))
+            if hasattr(self.pages, "native"):
+                receipt = self.trial.receipts[DeliveryKey(key.removesuffix(":confirmed"), _C)][0]
+                durable.setdefault(camera, []).append(round((receipt - confirmed) / 1_000_000))
         self.case.assertEqual(self.evaluate("Object.values(window.noticeAdditions).sort()"), [1] * len(targets))
         active_requests = self._polling_metrics()
         sockets = self.audit_sockets(readers, recorders)
@@ -354,6 +389,7 @@ class ApplicationTrial:
         first, last = self.resources[0], self.resources[-1]
         seconds = (last[0] - first[0]) / 1_000_000_000
         return {"timing_ms": self.timings, "notifications_ms": present, "samples": self.samples,
+                **({"durable_receipts_ms": durable} if hasattr(self.pages, "native") else {}),
                 "browser_process_tree": {"sample_seconds": round(seconds, 2),
                     "peak_mib": round(max(row[1] for row in self.resources) / 1048576, 1),
                     "average_one_core_pct": round((last[2] - first[2]) / seconds * 100, 1),
@@ -363,6 +399,13 @@ class ApplicationTrial:
                 "pre_restart_marker_samples_after_restart": self.recovery_buffer_samples}
 
     def _polling_metrics(self):
+        if hasattr(self.pages, "native"):
+            self.case.assertTrue(self.evaluate("""
+                performance.getEntriesByType("resource").every(entry => {
+                    const url = new URL(entry.name);
+                    return url.origin === location.origin && !url.username && !url.password;
+                })
+            """))
         result = self.evaluate(r"""
             (() => {
                 const entries = performance.getEntriesByType("resource").filter(
@@ -417,7 +460,10 @@ class ApplicationTrial:
             if directory:
                 self.pages.call("screenshot", page=PAGE, path=str(directory / f"live-{width}x{height}.png"))
             self.layouts.append({"width": width, "height": height, **layout})
-        self.viewport(1440, 900)
+        if hasattr(self.pages, "native"):
+            self.pages.call("reset-viewport", page=PAGE)
+        else:
+            self.viewport(1440, 900)
 
     def _lifecycle(self):
         focus = '[aria-label="Focus Front Door"]'
@@ -475,12 +521,20 @@ class ApplicationTrial:
         self.case.assertEqual(request(self.server, "GET", media_path(identity), one)[0], 403)
         self.case.assertEqual(request(self.server, "GET", media_path(identity), full | {"Range": "bytes=0-7"})[0], 206)
         self.case.assertEqual(request(self.server, "GET", other_feed)[0], 401)
+        if hasattr(self.pages, "native"):
+            historical_fetch = (f"fetch({json.dumps(media_path(identity))}, "
+                                "{headers: {Range: 'bytes=0-7'}}).then(response => response.status)")
+            self.case.assertEqual(self.evaluate(historical_fetch), 206)
         self.click(".sign-out")
         self.expect(lambda: self.evaluate("Boolean(document.querySelector('#access-key:enabled'))"), "logout")
         self.case.assertEqual(self.evaluate("document.querySelectorAll('video,[data-notification]').length"), 0)
         self.submit("single")
         self.wait_for_frames(monotonic_ns(), {first})
         self.case.assertEqual([row["id"] for row in self.evaluate(VIDEO)], [first])
+        if hasattr(self.pages, "native"):
+            self.case.assertEqual(self.evaluate(historical_fetch), 403)
+        if self.uses_notification_panel:
+            self.click('[aria-label="Notifications"]')
         self.expect(lambda: len(self.evaluate(NOTICE)) == 1, "mismatched event scope shows peer receipt")
         self.case.assertEqual([row[1] for row in self.evaluate(NOTICE)], [second])
         started = monotonic()

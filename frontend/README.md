@@ -28,7 +28,15 @@ The fixture constructs the application through `serve_application` in `experimen
 
 - `src/main.tsx` contains the authenticated React Router shell, camera views, and Base UI notification dialog. Tailwind v4 and shared CSS tokens define the espresso and amber materials. Space Grotesk and Lucide are bundled. The [Liqui Design reference](https://github.com/leefanv/liqui-design) informed the material treatment. The implementation uses original CSS.
 - `src/api.ts` owns bounded polling and the session-view checks for authorized snapshots. The view identifier is bound to the opaque HttpOnly cookie on the server. It carries no authority on its own. Route and session changes abort obsolete work, and the session key and protected data stay out of browser storage.
-- `src/player.tsx` uses the hash-checked HLS.js asset supplied by the approved loopback relay through the adapter. The player reports Live only while frames advance, with a watchdog for stalls. Focus, route changes, sign-out and page exit release unused players.
+- `src/player.tsx` uses the hash-checked HLS.js asset supplied by the loopback relay through the adapter. It polls the authorized source generation, destroys the player and clears its media on change or loss of evidence, and requires advancing frame callbacks before showing Live. After ordinary buffering it revalidates the same generation before presenting advancing frames again. Focus, route changes, sign-out and page exit release unused players and cancel their status polls.
 - The application adapter serves the known SPA routes and a bounded set of hashed build assets. It reuses the existing host and origin checks, protected cache policy, loopback listener, managed recording ranges and mediated HLS delivery. App grants for live inventory, exact or whole-camera historical access, event camera scope and recipient access are resolved on the server. Current event-level decisions remain part of the durable inbox policy. The inbox is a bounded receipt snapshot.
 
-The frontend uses browser APIs and same-origin HTTP. A separate Tauri/WebView2 trial is needed to establish desktop-runtime playback, cookie and window lifecycle behavior.
+The frontend uses browser APIs and same-origin HTTP in both runtimes. The [Windows desktop fixture](../desktop/README.md) builds a thin Tauri wrapper around this same application adapter and Vite build. The development handoff records the separate WebView2 feasibility results.
+
+The application fixture configures MediaMTX 1.23.0 HLS plus a separate authenticated control listener bound to IPv4 loopback. The adapter verifies RTSP source lifecycle and muxer identity through bounded local reads. Only a generation identifier reaches an authorized client. Use the focused three-reconnect-per-runtime trial with the Chromium and desktop environment variables from the existing fixture instructions.
+
+```powershell
+$env:LAVN_RUN_SOURCE_GENERATION = "corrected"
+py -B -m unittest discover -s tests -p test_live_generation.py -v
+Remove-Item Env:LAVN_RUN_SOURCE_GENERATION
+```

@@ -3,8 +3,19 @@ import { createInterface } from "node:readline";
 import { writeFile } from "node:fs/promises";
 
 const port = process.argv[2];
-const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
-const socket = new WebSocket(version.webSocketDebuggerUrl);
+const desktopOrigin = process.argv[3];
+const readEndpoint = async path =>
+  (await fetch(`http://127.0.0.1:${port}${path}`, {
+    signal: AbortSignal.timeout(2000), redirect: "error",
+  })).json();
+const target = desktopOrigin
+  ? (await readEndpoint("/json/list")).find(tab => tab.type === "page" && new URL(tab.url).origin === desktopOrigin)
+  : await readEndpoint("/json/version");
+const endpoint = new URL(target.webSocketDebuggerUrl);
+if (endpoint.protocol !== "ws:" || endpoint.hostname !== "127.0.0.1" || endpoint.port !== port) {
+  throw Error("Unexpected DevTools endpoint");
+}
+const socket = new WebSocket(endpoint);
 await new Promise((resolve, reject) => {
   socket.addEventListener("open", resolve, {once: true});
   socket.addEventListener("error", reject, {once: true});
@@ -63,13 +74,22 @@ try {
       let response;
       if (input.operation === "open") {
         if (pages.size >= 4 || pages.has(input.page)) throw Error("invalid page");
-        const {browserContextId} = await send("Target.createBrowserContext", {disposeOnDetach: true});
-        const {targetId} = await send("Target.createTarget", {url: "about:blank", browserContextId});
-        const {sessionId} = await send("Target.attachToTarget", {targetId, flatten: true});
+        let sessionId;
+        if (desktopOrigin) {
+          if (pages.size || input.cookie || input.origin !== desktopOrigin) throw Error("invalid desktop target");
+        } else {
+          const {browserContextId} = await send("Target.createBrowserContext", {disposeOnDetach: true});
+          const {targetId} = await send("Target.createTarget", {url: "about:blank", browserContextId});
+          ({sessionId} = await send("Target.attachToTarget", {targetId, flatten: true}));
+        }
         const page = {sessionId, origin: input.origin};
         pages.set(input.page, page);
         if (input.cookie) await cookie(page, input);
-        await send("Page.navigate", {url: input.origin + (input.path ?? "/notifications")}, sessionId);
+        const destination = new URL(input.path ?? "/notifications", input.origin);
+        if (destination.origin !== input.origin) throw Error("invalid page origin");
+        if (!desktopOrigin || destination.pathname !== "/") {
+          await send("Page.navigate", {url: destination.href}, sessionId);
+        }
         response = true;
       } else if (input.operation === "session") {
         const page = pages.get(input.page);
@@ -87,6 +107,14 @@ try {
         }, sessionId);
         await send("Emulation.setEmulatedMedia", {features: input.features ?? []}, sessionId);
         response = true;
+      } else if (input.operation === "reset-viewport" && desktopOrigin) {
+        const {sessionId} = pages.get(input.page);
+        await send("Emulation.clearDeviceMetricsOverride", {}, sessionId);
+        await send("Emulation.setEmulatedMedia", {features: []}, sessionId);
+        response = true;
+      } else if (input.operation === "cookie-attributes" && desktopOrigin) {
+        const {cookies} = await send("Network.getCookies", {urls: [desktopOrigin + "/api/session"]});
+        response = cookies.map(({name, httpOnly, sameSite, path}) => ({name, httpOnly, sameSite, path}));
       } else if (input.operation === "screenshot") {
         const {sessionId} = pages.get(input.page);
         const {data} = await send("Page.captureScreenshot", {format: "png", fromSurface: true}, sessionId);
@@ -101,6 +129,8 @@ try {
     }
   }
 } finally {
-  if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({id: ++next, method: "Browser.close"}));
+  if (!desktopOrigin && socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({id: ++next, method: "Browser.close"}));
+  }
   socket.close();
 }

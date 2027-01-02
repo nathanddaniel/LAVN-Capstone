@@ -25,10 +25,10 @@ class BrowserPages:
         try:
             line = self.lines.get(timeout=5)
             if not line:
-                raise RuntimeError("Chromium observer exited")
+                raise RuntimeError("DevTools observer exited")
             data = json.loads(line)
         except (Empty, ValueError):
-            raise RuntimeError("Chromium observer did not return a bounded response") from None
+            raise RuntimeError("DevTools observer did not return a bounded response") from None
         if "error" in data:
             raise RuntimeError(data["error"])
         return data
@@ -73,48 +73,63 @@ def browser_pages(*, loopback_media=False):
             if not port_file.is_file():
                 raise RuntimeError("Chromium did not open DevTools")
             port = port_file.read_text(encoding="ascii").splitlines()[0]
-            script = Path(__file__).with_name("notification_browser.mjs")
-            with subprocess.Popen(["node", str(script), port], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, text=True, encoding="utf8") as driver:
-                lines = Queue(2)
-                reader_stop = Event()
-
-                def offer(line):
-                    while not reader_stop.is_set():
-                        try:
-                            lines.put(line, timeout=.1)
-                            return True
-                        except Full:
-                            continue
-                    return False
-
-                def read():
-                    while line := driver.stdout.readline(16384):
-                        if not offer(line.rstrip()):
-                            return
-                    offer(None)
-
-                reader = Thread(target=read, name="fixture-chromium-observer")
-                reader.start()
-                pages = BrowserPages(driver, lines, browser.pid)
-                try:
-                    if pages._response() != {"ready": True}:
-                        raise RuntimeError("Chromium observer did not start")
-                    yield pages
-                finally:
-                    reader_stop.set()
-                    driver.stdin.close()
-                    try:
-                        driver.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        driver.kill()
-                        driver.wait(timeout=5)
-                    reader.join(2)
-                    if reader.is_alive():
-                        raise RuntimeError("Chromium observer did not stop")
+            with observe_pages(port, browser.pid) as pages:
+                yield pages
         finally:
             try:
                 browser.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 browser.kill()
                 browser.wait(timeout=8)
+
+
+@contextmanager
+def observe_pages(port, pid, *, origin=None, socket_collector=None):
+    script = Path(__file__).with_name("notification_browser.mjs")
+    command = ["node", str(script), str(port)]
+    if origin:
+        command.append(origin)
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, encoding="utf8") as driver:
+        if socket_collector is not None:
+            try:
+                socket_collector.track(driver, "cdp-observer")
+            except Exception:
+                driver.kill()
+                raise
+        lines = Queue(2)
+        reader_stop = Event()
+
+        def offer(line):
+            while not reader_stop.is_set():
+                try:
+                    lines.put(line, timeout=.1)
+                    return True
+                except Full:
+                    continue
+            return False
+
+        def read():
+            while line := driver.stdout.readline(16384):
+                if not offer(line.rstrip()):
+                    return
+            offer(None)
+
+        reader = Thread(target=read, name="fixture-devtools-observer")
+        reader.start()
+        pages = BrowserPages(driver, lines, pid)
+        try:
+            if pages._response() != {"ready": True}:
+                raise RuntimeError("DevTools observer did not start")
+            yield pages
+        finally:
+            reader_stop.set()
+            driver.stdin.close()
+            try:
+                driver.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                driver.kill()
+                driver.wait(timeout=5)
+            reader.join(2)
+            if reader.is_alive():
+                raise RuntimeError("DevTools observer did not stop")

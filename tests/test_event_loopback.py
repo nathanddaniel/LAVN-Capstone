@@ -451,6 +451,32 @@ class EventLoopbackTests(unittest.TestCase):
                                              "new_indexed_while_event_db_locked": {c: len(items) for c, items in extra.items()}}}),
                   flush=True)
 
+        def confirm_after_desktop_close():
+            from event_recipient_loopback import _B, _C
+            from experiments.event_recipients import DeliveryKey
+
+            # The original five presentations have already been checked. Drive a new
+            # confirmation through the same live model, outbox and durable inbox pipeline.
+            previous = len(transitions[second])
+            expected[second].extend(("confirmed", "source_invalidated"))
+            recipient_trial.expected[second] += ((_B, _C),)
+            contexts.pop(second)
+            cue(first, "negative")
+            cue(second, "positive")
+            await_evidence(lambda: len(transitions[second]) == previous + 1,
+                           "new backend confirmation after native close")
+            confirmation = transitions[second][-1]
+            append(engine.invalidate(contexts.pop(second)))
+            cue(second, "negative")
+            keys = [DeliveryKey(confirmation.event_id, recipient) for recipient in (_B, _C)]
+            self.wait(lambda: all(key in recipient_trial.receipts for key in keys),
+                      "two independently read durable receipts after native close")
+            event = event_store.read(confirmation.event_id)
+            self.assertEqual(event.confirmation, confirmation)
+            self.assertIsNotNone(event.terminal)
+            return {label: round((recipient_trial.receipts[key][0] - confirmation.confirmed_ns) / 1e6)
+                    for label, key in zip(("B", "C"), keys)}
+
         store = recording.RecordingStore(recording.RecordingConfig(archive, 256_000_000, 1),
                                          faults.FFPROBE, on_publish=lambda item: indexer.notify(item))
         index = RecordingIndex(archive, camera_ids=cameras, ffprobe=faults.FFPROBE)
@@ -561,6 +587,10 @@ class EventLoopbackTests(unittest.TestCase):
                         application_trial.recovery(cleanup, readers, recorders)
                     application_report = (application_trial.verify(archived, readers, recorders)
                                           if application_trial is not None else None)
+                    if application_trial is not None and hasattr(self, "verify_after_desktop_close"):
+                        application_report["after_native_close"] = self.verify_after_desktop_close(
+                            application_trial, index, hosts, recorders, confirm_after_desktop_close,
+                        )
                     print(json.dumps({"per_camera": {
                         camera: {"transitions": expected[camera], "counts": {k: seen[camera, k]
                                  for k in ("positive", "negative", "failure")}, "indexed": len(archived[camera]),

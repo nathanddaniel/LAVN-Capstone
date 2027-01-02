@@ -290,6 +290,7 @@ class RecordingHTTPServer(ThreadingHTTPServer, RecordingScope):
 class _Handler(BaseHTTPRequestHandler):
     server_version = "LAVN"
     sys_version = ""
+    require_live_generation = False
 
     def setup(self):
         super().setup()
@@ -468,6 +469,15 @@ class _Handler(BaseHTTPRequestHandler):
             raise _ResponseError(405, "method_not_allowed", (("Allow", "GET"),))
         if self._header("Range") is not None:
             raise _ResponseError(400, "live_range_unsupported")
+        live = self.server.live
+        if self.require_live_generation and not live.generation_enabled:
+            raise _ResponseError(503, "live_generation_unavailable")
+        if self.require_live_generation and resource == "generation":
+            if target.query:
+                raise _ResponseError(400, "invalid_live_request")
+            generation = live.generation(camera, self._deadline)
+            self._require_live_grant(self._authenticated_context(), camera)
+            return self._json(200, {"generation": generation})
 
         def write(kind, body):
             # A blocking playlist reload can outlast the admission decision.
@@ -475,7 +485,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._headers(200, kind, len(body))
             self._write(body)
 
-        self.server.live.deliver(camera, resource, target.query, self._deadline, write)
+        live.deliver(camera, resource, target.query, self._deadline, write)
 
     def _require_live_grant(self, context, camera):
         if context is not self.server._context or not self.server.grant.permits_live(camera):

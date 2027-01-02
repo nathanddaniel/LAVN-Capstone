@@ -38,7 +38,8 @@ class FakeRelay(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.calls.append((self.path, self.headers))
-        resource = self.path.partition("?")[0].rsplit("/", 1)[-1]
+        path = self.path.partition("?")[0]
+        resource = path if path in self.server.responses else path.rsplit("/", 1)[-1]
         status, kind, body = self.server.responses[resource]
         if callable(body):
             try:
@@ -91,8 +92,8 @@ class LiveHTTPTests(unittest.TestCase):
         self.token, self.password = token_urlsafe(32), token_urlsafe(32)
 
     @contextmanager
-    def delivery(self, relay, grant):
-        delivery = live_hls.LiveHLS(relay.server_port, "fixture", self.password, CAMERAS)
+    def delivery(self, relay, grant, *, control=None):
+        delivery = live_hls.LiveHLS(relay.server_port, "fixture", self.password, CAMERAS, control=control)
         with patch.object(delivery, "runtime", return_value=b"Hls"), redirect_stderr(io.StringIO()) as log:
             with running_server(self.fixture.reader, grant, self.token, live=delivery) as server:
                 yield server, sign_in(server, self.token)
@@ -101,6 +102,78 @@ class LiveHTTPTests(unittest.TestCase):
 
     def get(self, server, camera, resource, auth=None):
         return request(server, "GET", f"/api/live/{camera}/{resource}", auth)
+
+    def test_sg2_sg3_obsolete_blocked_playlist_and_muxer_are_rejected(self):
+        camera, peer = CAMERAS
+        first_ready = "2027-01-01T12:00:01.000000123Z"
+        first_muxer = "2027-01-01T12:00:02Z"
+        path = f"/v3/paths/get/{camera}"
+        muxer = f"/v3/hls/muxers/get/{camera}"
+
+        def metadata(relay, ready, created, *, online=True):
+            for key, value in ((path, {"name": camera, "available": True, "online": online, "availableTime": ready,
+                                      "onlineTime": ready, "source": {"type": "rtspSession", "id": RELAY_SESSION}}),
+                               (muxer, {"path": camera, "created": created})):
+                relay.responses[key] = 200, "application/json", json.dumps(value).encode("ascii")
+
+        with upstream() as relay, upstream() as control, self.delivery(
+                relay, DevelopmentGrant(frozenset(CAMERAS)),
+                control=(control.server_port, "source-control", token_urlsafe(24))) as (server, auth):
+            metadata(control, first_ready, first_muxer)
+            original = server.live.generation(camera, monotonic() + 2)
+            self.assertEqual(self.get(server, camera, MASTER, auth)[0], 400)
+            master = f"{MASTER}?generation={original}"
+            self.assertEqual(self.get(server, camera, master)[0], 401)
+            status, _, body = self.get(server, camera, master, auth)
+            self.assertEqual(status, 200)
+            child = body.decode().splitlines()[-1]
+            self.assertNotIn(RELAY_SESSION, child)
+            self.assertEqual(self.get(server, peer, child, auth)[0], 503)
+
+            replacement_ready = "2027-01-01T12:00:03Z"
+            release = Event()
+
+            def blocked(handler):
+                relay.waiting.set()
+                if release.wait(2):
+                    handler.send_response(200)
+                    handler.send_header("Content-Type", live_hls._PLAYLIST_TYPE)
+                    handler.end_headers()
+                    handler.wfile.write(MEDIA_BODY.encode())
+
+            relay.responses[MEDIA] = 200, live_hls._PLAYLIST_TYPE, blocked
+            with ThreadPoolExecutor(1) as pool:
+                pending = pool.submit(self.get, server, camera, child, auth)
+                try:
+                    self.assertTrue(relay.waiting.wait(1))
+                    metadata(control, replacement_ready, first_muxer)
+                finally:
+                    release.set()
+                status, _, body = pending.result(timeout=3)
+            self.assertEqual((status, json.loads(body)), (409, {"error": "live_generation_changed"}))
+            replacement = server.live.generation(camera, monotonic() + 2)
+            self.assertNotEqual(replacement, original)
+            self.assertEqual(self.get(server, camera, child, auth)[0], 409)
+            self.assertEqual(self.get(server, camera, master, auth)[0], 409)
+            next_master = f"{MASTER}?generation={replacement}"
+            self.assertEqual(self.get(server, camera, next_master, auth)[0], 409)
+            metadata(control, replacement_ready, "2027-01-01T12:00:04Z")
+            self.assertEqual(self.get(server, camera, next_master, auth)[0], 200)
+            metadata(control, replacement_ready, "2027-01-01T12:00:04Z", online=False)
+            self.assertEqual(self.get(server, camera, next_master, auth)[0], 503)
+            metadata(control, "2027-01-01T12:00:05Z", "2027-01-01T12:00:06Z")
+            self.assertEqual(self.get(server, camera, next_master, auth)[0], 409)
+            metadata(control, first_ready, first_muxer)
+            self.assertEqual(self.get(server, camera, master, auth)[0], 503)
+
+    def test_sg3_generation_checks_share_the_existing_hls_fetch_deadline(self):
+        delivery = live_hls.LiveHLS(1, "fixture", self.password, CAMERAS, control=(2, "api", self.password))
+        callback = Event().set
+        generation = "a" * 32
+        with patch.object(live_hls, "monotonic", return_value=100.0), \
+                patch.object(delivery, "_deliver_generation") as guarded:
+            delivery.deliver(CAMERAS[0], MASTER, f"generation={generation}", 120, callback)
+            guarded.assert_called_once_with(CAMERAS[0], MASTER, {}, 108, callback, generation)
 
     def test_ri6_inflight_reload_rechecks_session_and_grant_before_output(self):
         grant = DevelopmentGrant(frozenset(CAMERAS))

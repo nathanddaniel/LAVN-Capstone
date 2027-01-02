@@ -9,6 +9,24 @@ This is the chronological record of **completed** engineering changes to LAVN. C
 
 ## Completed Changes
 
+### 2027-01-02 — Attribute socket ownership across the native fixture lifecycle
+
+- **Implementation.** Added the fixture socket collector, periodic sampler, focused attribution tests, and bounded native diagnostic trial. Updated the application and desktop fixture audits and reused the marked reconnect matrix. Unexpected rows retain sanitized process-incarnation, lifecycle and endpoint classification evidence.
+- **Verification.** NI-1 through NI-6 diagnostics and regressions ran against the existing binaries. The single completed native sequence collected 83 socket snapshots in 31.188 s with zero prohibited observations. Its three reconnects showed zero obsolete marks, healthy playback advanced in 1,000 ms, and the notification appeared in 906 ms. Six deterministic diagnostics passed. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3e-increment-2b-native-network-isolation-diagnostics) records commands, limits and cleanup.
+- **Disposition.** CONDITIONAL PASS. The historical native socket observation remains unattributed. The sampled development checkpoint can advance while formal isolation verification tracks the unresolved evidence.
+
+### 2027-01-01 — Bind application HLS recovery to the current RTSP source generation
+
+- **Implementation.** Added bounded private MediaMTX lifecycle and muxer verification in `scripts/live_hls.py`, with generation-scoped media release through `scripts/recording_http.py` and `experiments/application_http.py`. Updated the shared player and application API to discard obsolete attempts and require advancing frames from authorized current-generation media. Kept the existing HLS route, on-demand muxers, fetch budget and independent recording and detector paths.
+- **Verification.** The baseline WebView2 matrix reproduced 41 observations of one obsolete frame after concealment. Final Windows Chromium and WebView2 matrices observed zero obsolete presentations in all six reconnects. Representative SYS-5 and SYS-6 experimental gates and post-close backend continuity passed. Default discovery passed 438 with 63 skips and zero failures. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3e-increment-2a-live-source-generation) records SG-1 through SG-10, commands, per-cycle timings, security findings and teardown.
+- **Verdict.** PARTIAL PASS. The final recovery and cleanup checks passed. An earlier native established non-loopback socket observation remains unattributed even though later strict sampled audits passed.
+
+### 2027-01-01 — Evaluate the LAVN Tauri/WebView2 desktop runtime
+
+- **Implementation.** Added the pinned Windows wrapper and build instructions in `desktop/`. The shell uses the existing same-origin React application, denies native privilege requests and new windows, and keeps backend lifecycle in the disposable Python fixture. Updated `.gitignore` and `frontend/README.md`.
+- **Verification.** Added `tests/desktop_fixture.py` and `tests/test_desktop_integration.py` and extended the shared application, DevTools, and event fixtures. All 11 native tests passed, and default Windows discovery passed 434 with 61 declared skips. The later native trial met the experimental SYS-5 / VT-9 and SYS-6 / VT-7 gates at 593 ms for both advancing feeds and 796 ms for the slowest authorized notice. Both recorders and model hosts progressed after native close, and another confirmed event generated two durable receipts. The [handoff](DEVELOPMENT_HANDOFF.md#p3-phase-3e-increment-2-tauriwebview2-desktop-feasibility) records commands, cleanup, and native screenshots.
+- **Verdict.** PARTIAL PASS. One restart briefly presented frames from the previous publisher after initial concealment. Keep HLS provisional and investigate bounded reconnect freshness. Formal verification and production desktop deployment remain open.
+
 ### 2027-01-01 — Correct application notification recovery and enforce synthetic timing
 
 - **Implementation.** Updated `frontend/src/main.tsx` and `frontend/src/api.ts` to scrub unavailable receipt rows, retain at most eight anonymous slots per mounted surface and restore only freshly authorized content. Receipt presentation distinguishes restored items from new receipts within the bounded window. Route and session changes invalidate obsolete work.

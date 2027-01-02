@@ -23,12 +23,16 @@ FIRST = frozenset({"camera-1"})
 
 class RelayFixture:
     cameras = BOTH
+    generation_enabled = True
 
     def runtime(self):
         return b""
 
     def deliver(self, camera, resource, query, deadline, write):
         write("application/vnd.apple.mpegurl", b"#EXTM3U\n")
+
+    def generation(self, camera, deadline):
+        return "a" * 32
 
 
 def sign_in(server, name, previous=None):
@@ -133,6 +137,46 @@ class ApplicationHTTPTests(InboxFixture, unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn("Max-Age=0", headers["Set-Cookie"])
             self.assertEqual(request(server, "GET", "/api/session", current)[0], 401)
+
+    def test_sg7_generation_response_rechecks_scope_and_replaced_session(self):
+        route = "/api/live/camera-1/generation"
+        for change in ("grant", "replace", "expiry", "logout"):
+            self.clock = 0
+            with self.subTest(change=change), self.server() as server:
+                old, view, _ = sign_in(server, "both")
+                old["X-Application-View"] = view
+                self.assertEqual(request(server, "GET", route)[0], 401)
+                self.assertEqual(request(server, "GET", route, old)[0], 200)
+                self.assertEqual(request(server, "GET", route + "?camera=2", old)[0], 400)
+                entered, release = Event(), Event()
+                result = Queue(1)
+
+                def generation(*_):
+                    entered.set()
+                    release.wait(.75)
+                    return "a" * 32
+
+                with patch.object(self.relay, "generation", generation):
+                    worker = Thread(target=lambda: result.put(request(server, "GET", route, old)))
+                    worker.start()
+                    try:
+                        self.assertTrue(entered.wait(.5))
+                        if change == "grant":
+                            server.set_access("both", Principal(live=frozenset({"camera-2"})))
+                        elif change == "replace":
+                            sign_in(server, "single", old)
+                        elif change == "expiry":
+                            self.clock = SESSION_SECONDS
+                        else:
+                            self.assertEqual(request(server, "POST", "/api/session/logout",
+                                                     old | {"Origin": server.origin})[0], 200)
+                    finally:
+                        release.set()
+                        worker.join(2)
+                    self.assertFalse(worker.is_alive())
+                code, _, body = result.get_nowait()
+                self.assertEqual(code, 403 if change == "grant" else 401)
+                self.assertNotIn("generation", json.loads(body))
 
     def test_blocked_inbox_cannot_release_old_session_data(self):
         self.event()

@@ -48,7 +48,7 @@ class ApplicationIntegration(unittest.TestCase):
                         and tools.MEDIAMTX and detector.psutil, "configure the existing Windows fixture prerequisites")
         self.assertTrue((DIST / "index.html").is_file(), "build the React frontend first")
         self.addCleanup(self.check_cleanup)
-        detector.DetectorInputLiveTests.setUp(self, with_hls=True)
+        detector.DetectorInputLiveTests.setUp(self, with_hls=True, source_generations=True)
 
     def check_cleanup(self):
         if hasattr(self, "relay"):
